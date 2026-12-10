@@ -384,7 +384,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // iOS has no back key: its back is the swipe in from the left edge (a navigation stack
     // pops, Safari goes back a page). Android's back gesture from the left edge becomes that
     // swipe as it happens (MainActivity passes on the system's progress), so the page follows
-    // the finger. A back with no gesture to follow (the button) does nothing.
+    // the finger. MainActivity handles the other edge and the Back button.
 
     /** A finger slot held by the back swipe, not by a pointer. */
     private static final int SYNTHETIC = -2;
@@ -397,7 +397,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private float backX, backY;        // where it is on the panel, 0..1
 
     /**
-     * A back gesture begins from the left or the right edge, the finger at (touchX, touchY)
+     * A back gesture begins from the left edge, the finger at (touchX, touchY)
      * on this view. False if there is no iOS on the panel to take it.
      */
     boolean backStart(float touchX, float touchY) {

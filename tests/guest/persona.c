@@ -68,6 +68,15 @@ int main(void) {
   io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleKeyStore"));
   io_connect_t conn = 0;
   IOServiceOpen(svc, mach_task_self(), 0, &conn);
+  const uint32_t selectors[] = {17, 35};
+  for (int i = 0; i < 2; ++i) {
+    uint64_t handle = 0;
+    uint8_t state[4096];
+    size_t len = sizeof state;
+    kr = IOConnectCallMethod(conn, selectors[i], &handle, 1, NULL, 0, NULL, NULL, state, &len);
+    printf("keybag state selector %u: kr %#x, %zu bytes\n", selectors[i], kr, len);
+    bad += kr || len != 2 || state[0] != 0x31 || state[1] != 0;
+  }
   uint8_t key[32], wrapped[128], back[32];
   for (int i = 0; i < 32; ++i) key[i] = (uint8_t)(i * 7 + 1);
   uint64_t in[2] = {0 /*handle*/, 7 /*class*/}, cls = 0;

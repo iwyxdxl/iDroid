@@ -175,29 +175,35 @@ void make_dynamic_region(const char* guest_dir) {
   (void)guest_dir;
 }
 
-// Where there is a GPU, the window server composites with Metal as it does on a phone:
-// the two functions of QuartzCore that fwprep turned to the CPU renderer in the cache's
-// file (codePatches in tools/fwprep/cache.go) get their first instructions back, in this
-// process's copy of the pages. A word that is neither the patch's nor the original's is
-// another cache: left alone.
-void restore_metal_compositor() {
-  struct Word { uint64_t addr; uint32_t patched, original; };
-  static const Word kWords[] = {
-      {0x184301BB4, 0x140DBE09, 0xD503237F},  // AccelServer::renderer: b sw_renderer / pacibsp
-      {0x1846BA540, 0xD2800000, 0xD503237F},  // CAMetalContextCreate: mov x0, #0 / pacibsp
-      {0x1846BA544, 0xD65F03C0, 0xA9BE4FF4},  //   ret / stp x20, x19, [sp, #-0x20]!
-  };
-  for (const Word& w : kWords) {
+struct CacheWord { uint64_t addr; uint32_t patched, original; };
+
+// Only restore a known set of instructions, including caches already prepared by older fwprep.
+template <size_t N>
+void restore_cache_words(const char* name, const CacheWord (&words)[N]) {
+  for (const CacheWord& w : words) {
     auto* p = reinterpret_cast<uint32_t*>(w.addr);
     if (!vm::range_in_guest(w.addr, 4) || (*p != w.patched && *p != w.original)) {
-      logf("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
+      logf("ikernel: unknown %s cache instructions, leaving them unchanged", name);
       return;
     }
   }
-  for (const Word& w : kWords)
+  for (const CacheWord& w : words)
     if (*reinterpret_cast<uint32_t*>(w.addr) != w.original && !vm::write_code(w.addr, &w.original, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)w.addr, strerror(errno));
 }
+
+// Older firmware installs disabled the index because vm_copy lost writes to shared files.
+constexpr CacheWord kIconServices[] = {
+    {0x1C204D824, 0xD2800000, 0xF8687A80},
+    {0x1C206BAC0, 0x52800020, 0xF8287AB3},
+};
+
+// With a GPU, undo fwprep's software compositor patches in this process only.
+constexpr CacheWord kQuartzCore[] = {
+    {0x184301BB4, 0x140DBE09, 0xD503237F},  // AccelServer::renderer: b sw_renderer / pacibsp
+    {0x1846BA540, 0xD2800000, 0xD503237F},  // CAMetalContextCreate: mov x0, #0 / pacibsp
+    {0x1846BA544, 0xD65F03C0, 0xA9BE4FF4},  //   ret / stp x20, x19, [sp, #-0x20]!
+};
 
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
 constexpr uint32_t kMrsTpidrMask = 0xFFFFFFE0u;
@@ -449,7 +455,8 @@ void map_shared_cache(const char* guest_dir) {
     map_cache_file(p, false);
   }
   closedir(d);
-  if (gpu::present()) restore_metal_compositor();
+  restore_cache_words("IconServices", kIconServices);
+  if (gpu::present()) restore_cache_words("QuartzCore", kQuartzCore);
   patch_shared_cache_fast_svc();
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {

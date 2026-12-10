@@ -91,13 +91,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := markMigrated(root, v); err != nil {
 		return err
 	}
-	if err := pruneLaunchdCache(root); err != nil {
-		return err
-	}
-	if err := ensureOwnJobs(root); err != nil {
-		return err
-	}
-	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"))
+	return prepareLaunchd(root)
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard

@@ -107,3 +107,54 @@ func TestDNSJob(t *testing.T) {
 		}
 	}
 }
+
+func TestJobRestoresWidgetService(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	for _, dir := range []string{xpc, db} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	disabled := filepath.Join(db, "disabled.plist")
+	const key = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
+	services := map[string]any{"com.apple.chronoservices": true}
+	for path, doc := range map[string]map[string]any{
+		cache + ".orig": {"LaunchDaemons": map[string]any{
+			key: map[string]any{"Label": "com.apple.chronod", "MachServices": services, "KeepAlive": true},
+		}},
+		cache:    {"LaunchDaemons": map[string]any{installerJobKey: installerJob()}},
+		disabled: {"com.apple.chronod": true, "other": true},
+	} {
+		if err := writePlist(path, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte("p1-2-v3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatal(err)
+	}
+	read := func(path string) map[string]any {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	jobs := read(cache)["LaunchDaemons"].(map[string]any)
+	job, _ := jobs[key].(map[string]any)
+	if !reflect.DeepEqual(job["MachServices"], services) || job["KeepAlive"] != nil || jobs[installerJobKey] == nil {
+		t.Fatalf("unexpected migrated jobs: %#v", jobs)
+	}
+	if d := read(disabled); d["com.apple.chronod"] != nil || d["other"] != true {
+		t.Fatal("migration did not preserve the expected disabled services")
+	}
+}

@@ -19,7 +19,7 @@ int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
   int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6);
-  if (argc == 2) bad |= http(atoi(argv[1]));
+  bad |= http(argc == 2 ? atoi(argv[1]) : 0);
   puts(bad ? "FAILED" : "done");
   return bad;
 }
@@ -53,16 +53,24 @@ static int http(int port) {
                              .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   sa_endpoints_t ep = {.sae_dstaddr = (struct sockaddr*)&addr, .sae_dstaddrlen = sizeof addr};
   if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK)) return 1;
-  // Network.framework registers the private EVFILT_SOCK before connecting.
+  // Network.framework registers both filters before connectx.
   enum { sock_filter = -13, connected = 0x800, disconnected = 0x1000 };
   int kq = kqueue();
-  struct kevent64_s ev = {.ident = fd, .filter = sock_filter, .flags = EV_ADD | EV_ONESHOT,
-                          .fflags = connected | disconnected};
-  if (kevent64(kq, &ev, 1, NULL, 0, 0, NULL)) return 1;
+  struct kevent64_s changes[] = {
+      {.ident = fd, .filter = EVFILT_READ, .flags = EV_ADD},
+      {.ident = fd, .filter = sock_filter, .flags = EV_ADD | EV_ONESHOT, .fflags = connected | disconnected}};
+  struct kevent64_s ev;
+  struct timespec idle = {0, 50000000};
+  int ready = kevent64(kq, changes, 2, &ev, 1, 0, &idle);
+  if (ready > 0) printf("before connect: filter %d flags %#x\n", ev.filter, ev.flags);
+  if (ready || !port) {
+    close(kq);
+    close(fd);
+    return ready != 0;
+  }
   if (connectx(fd, &ep, 0, 0, NULL, 0, NULL, NULL) && errno != EINPROGRESS) { perror("connectx"); return 1; }
   struct timespec timeout = {3, 0};
-  struct kevent64_s read_event = {.ident = fd, .filter = EVFILT_READ, .flags = EV_ADD};
-  if (kevent64(kq, &read_event, 1, &ev, 1, 0, &timeout) != 1 ||
+  if (kevent64(kq, NULL, 0, &ev, 1, 0, &timeout) != 1 ||
       ev.filter != sock_filter || ev.fflags != connected) return 1;
   int error = -1;
   socklen_t len = sizeof error;

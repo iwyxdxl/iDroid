@@ -121,6 +121,10 @@ final class Gpu {
     private static void configureHost(ProcessBuilder b, File dir) {
         b.environment().put("HOME", dir.getPath());
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+        configureDriver(b);
+    }
+
+    static void configureDriver(ProcessBuilder b) {
         if (XIAOMI_O1) b.environment().put("IDROID_MALI_PARTIAL", "1");
     }
 
@@ -135,7 +139,8 @@ final class Gpu {
         if (XIAOMI_O1) {
             // Mali lacks feedback and storage access for Core Animation's two-plane XR target.
             Collections.addAll(o, "--guest-env", "CA_DISABLE_LUMA_BOOST=1",
-                    "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
+                    "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
+                    "--guest-env", "CA_FORCE_FP16_FRAMEBUFFER=1");
             return o;
         }
         // iOS draws as often as this screen refreshes at its fastest.

@@ -129,9 +129,11 @@ is in [gpu/README.md](gpu/README.md).
 the whole screen, under Android's hidden system bars and around a camera cutout; where
 the screen's shape is not the panel's, the panel is as large as fits. There are no
 buttons on it: the Android volume keys are the phone's, and with no lock screen the side
-button has nothing to do (should iOS turn the panel off, a touch presses it). Swipes from
-the screen's edges reach iOS as its own edge swipes (Home, Control Center); Android shows
-its bars over the picture for a moment when one starts there.
+button has nothing to do (should iOS turn the panel off, a touch presses it).
+
+On Android 14 and later, swipe in from the left edge to go back in iOS or from the right
+edge to return to the iOS Home Screen. The Android Back button also sends Home.
+The bottom-edge gesture can take you to Android's own home screen.
 
 What iOS plays on its speaker, the app plays (`AudioLink.java`, an `AudioTrack`), while
 it is on screen. iOS sets its own volume with the volume keys; Android's media volume

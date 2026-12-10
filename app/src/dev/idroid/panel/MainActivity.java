@@ -53,18 +53,18 @@ public final class MainActivity extends Activity {
         Installer.handle(this, intent);
     }
 
-    /** A back with no gesture to follow: nothing on iOS; with no iOS on the panel, out of the app. */
-    private void backWithoutGesture() {
-        if (!panel.showsIos()) moveTaskToBack(true);
+    // Android reserves the bottom edge for its own Home gesture. A committed right-edge
+    // back or the Back button presses the guest's Home key. The left edge stays interactive.
+    private void homeOrBackground() {
+        if (!panel.showsIos()) {
+            moveTaskToBack(true);
+            return;
+        }
+        PanelLink current = link;
+        current.key(PanelLink.USAGE_HOME, true);
+        panel.postDelayed(() -> current.key(PanelLink.USAGE_HOME, false), 80);
     }
 
-    /**
-     * Android's back gesture from the left edge is iOS's, as it happens: the system tells how
-     * the finger moves from the moment it takes the gesture, and the panel's finger moves with
-     * it (PanelView.backStart). One from the right edge (iOS has none there) and a back with
-     * no gesture (the button, which gets onBackInvoked alone) are backWithoutGesture: nothing,
-     * or with no iOS on the panel, out of the app.
-     */
     @android.annotation.TargetApi(34)
     private void followBackGestures() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
@@ -73,8 +73,7 @@ public final class MainActivity extends Activity {
 
                     @Override
                     public void onBackStarted(BackEvent e) {
-                        // iOS has no back from the right edge: that one ends in backWithoutGesture.
-                        following = e.getSwipeEdge() != BackEvent.EDGE_RIGHT && panel.backStart(e.getTouchX(), e.getTouchY());
+                        following = e.getSwipeEdge() == BackEvent.EDGE_LEFT && panel.backStart(e.getTouchX(), e.getTouchY());
                     }
 
                     @Override
@@ -93,7 +92,7 @@ public final class MainActivity extends Activity {
                         boolean wasFollowing = following;
                         following = false;
                         if (wasFollowing) panel.backEnd(true);
-                        else backWithoutGesture();
+                        else homeOrBackground();
                     }
                 });
     }
@@ -102,7 +101,7 @@ public final class MainActivity extends Activity {
     @android.annotation.TargetApi(33)
     private void takeBack() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                this::backWithoutGesture);
+                this::homeOrBackground);
     }
 
     @Override
@@ -110,7 +109,7 @@ public final class MainActivity extends Activity {
         // Before Android 13 back is a key (from 13 on, onCreate's callback has it), with nothing
         // of the gesture before its end.
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-            if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) backWithoutGesture();
+            if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) homeOrBackground();
             return true;
         }
         int usage;

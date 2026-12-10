@@ -8,7 +8,9 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/mman.h>
 
 // A region four times `size` whose first `size` bytes are the pages of `old`.
@@ -102,6 +104,24 @@ int main(void) {
       }
     }
   }
+
+  // IconServices copies its index into a shared file mapping and then maps the file again.
+  char path[] = "/tmp/ios-copy-XXXXXX";
+  int fd = mkstemp(path);
+  if (fd < 0) { printf("mkstemp failed\nFAILED\n"); return 0; }
+  unlink(path);
+  if (ftruncate(fd, k) != 0) { printf("ftruncate failed\nFAILED\n"); return 0; }
+  uint8_t* src = mmap(NULL, k, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  uint8_t* dst = mmap(NULL, k, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  uint8_t* view = mmap(NULL, k, PROT_READ, MAP_SHARED, fd, 0);
+  if (src == MAP_FAILED || dst == MAP_FAILED || view == MAP_FAILED) { printf("FAILED\n"); return 0; }
+  memset(src, 0x57, k);
+  bad |= vm_copy(mach_task_self(), (vm_address_t)src, k, (vm_address_t)dst) != KERN_SUCCESS;
+  bad |= memcmp(src, view, k) != 0;
+  dst[k - 1] = 0x23;
+  bad |= view[k - 1] != 0x23 || src[k - 1] != 0x57;
+  printf("shared file: first=%#x last=%#x\n", view[0], view[k - 1]);
+  close(fd);
 
   printf(bad ? "FAILED\n" : "done\n");
   return 0;

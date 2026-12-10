@@ -433,12 +433,7 @@ int add_node(const Value& v, int parent) {
   return idx;
 }
 
-// The GPU, as Metal looks for it: an IOAcceleratorES that names the bundle in
-// /System/Library/Extensions to load and the device class in it (reims-vgpu's guest Metal
-// bundle). Published only where there is a GPU device (kernel/gpu.cpp): Metal takes the
-// hardware path in every process that finds one.
-void add_accelerator() {
-  if (!gpu::present()) return;
+void add_virtual_services() {
   int platform = -1;
   uint64_t top = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
@@ -446,6 +441,24 @@ void add_accelerator() {
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
   if (platform < 0) return;
+  auto publish = [&](Node n) {
+    n.id = ++top;
+    n.planes = 1;
+    n.props.t = Value::kDict;
+    n.parent = platform;
+    g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(n));
+  };
+
+  // Without this match configd's InterfaceNamer never signals readiness until timeout.
+  // SystemConfiguration waits synchronously for that signal on the Settings main thread.
+  Node stack;
+  stack.name = stack.cls = "IONetworkStack";
+  stack.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
+  publish(std::move(stack));
+
+  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
+  if (!gpu::present()) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
@@ -455,17 +468,12 @@ void add_accelerator() {
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", gpu::kServiceClass, "IOService", "IORegistryEntry", "OSObject"};
-  n.id = top + 1;
-  n.planes = 1;
-  n.props.t = Value::kDict;
   n.props.dict = {{"IOClass", str("RgfxAccelerator")},
                   {"IOProviderClass", str("IOResources")},
                   {"IOMatchCategory", str(gpu::kServiceClass)},
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")}};
-  n.parent = platform;
-  g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
-  g_nodes.push_back(std::move(n));
+  publish(std::move(n));
 }
 
 void load() {
@@ -490,7 +498,7 @@ void load() {
   Value root;
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
-  add_accelerator();
+  add_virtual_services();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -797,7 +805,8 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       return;
     }
     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
-    if (!w || !h || w > 8192 || h > 8192 || lay.bytes_per_element != 4) {
+    const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+    if (!w || !h || w > 8192 || h > 8192 || (!rgba16f && lay.bytes_per_element != 4)) {
       ILOG(kMissing, "framebuffer: swap %u surface %u is %ux%u with %u bytes per element", swap_id, surface_id, w, h,
            lay.bytes_per_element);
       iosurface::unhold(surface_id);
@@ -808,7 +817,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
       g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row};
+      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
     }
     if (old) iosurface::unhold(old);
   }
@@ -1839,6 +1848,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
           swap_end(std::move(swap));
         }
+      } else if (cls == "AppleKeyStore" && (selector == 17 || selector == 35) && inband_out >= 2) {
+        // Device state and extended device state are DER sets. With no SEP attributes,
+        // return an empty set. Echoing the 4096-byte capacity breaks the MIG reply.
+        obytes[0] = 0x31;
+        inband_out = 2;
       } else if (cls == "AppleKeyStore" && selector == 7 && scalar_out >= 1) {
         // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
         // has been unlocked since boot 4. A phone without a passcode: its keybag is open

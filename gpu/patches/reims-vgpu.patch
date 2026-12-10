@@ -1830,6 +1830,35 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn imports_whose_dma_buf_and_pointer_rt_refuses_count_so_on_vulkan() {
          use crate::core::num::ToUsize as _;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+index 0f92fda5a33c801faf7d563863bb2de4a76e3006..20a954f72bf69448b7dc6eaa928c9f7ceee54f9e 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+@@ -124,6 +124,9 @@ pub fn rt_texture_descriptor(d: &TextureDesc) -> Result<rt::TextureDescriptor, S
+         3 => rt::StorageMode::Memoryless,
+         mode => return Err(format!("storage mode {mode}")),
+     };
++    if out.storage_mode == rt::StorageMode::Memoryless && mali_coverage(pixel_format) {
++        out.pixel_format = rt::PixelFormat::R16Float;
++    }
+     if let Some(s) = d.swizzle {
+         out.swizzle = crate::gpu::runtime_swizzle(s).ok_or_else(|| {
+             let channels = [s.red, s.green, s.blue, s.alpha];
+@@ -133,6 +136,14 @@ pub fn rt_texture_descriptor(d: &TextureDesc) -> Result<rt::TextureDescriptor, S
+     Ok(out)
+ }
+ 
++/// QuartzCore accumulates signed path coverage in a transient R32Float attachment.
++/// Use a blendable float format for this scratch buffer on the O1.
++pub(super) fn mali_coverage(format: rt::PixelFormat) -> bool {
++    cfg!(target_os = "android")
++        && format == rt::PixelFormat::R32Float
++        && std::env::var("IDROID_MALI_PARTIAL").as_deref() == Ok("1")
++}
++
+ /// rt's storage mode `mode` as Metal numbers it (`MTLStorageMode`), the resource options' bits 4
+ /// to 7 that [`rt_texture_descriptor`] reads it from.
+ pub fn storage_number(mode: rt::StorageMode) -> u32 {
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 index 07e0599adbf9df4691d9915e3c820556a5904f78..43791541588e4808cc7fb0942771ca7ff4fde4e6 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
@@ -1844,23 +1873,17 @@ index 07e0599adbf9df4691d9915e3c820556a5904f78..43791541588e4808cc7fb0942771ca7f
      let present_fences =
          fences.is_some_and(|name| (device.extensions().iter()).any(|n| n.as_c_str() == name));
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
-index df0cd48f8f85b1850c40ee9c0bd6e5496b201435..8dbf4f38c4fa9f1a4b00f292a506cf1cc4ab9e5b 100644
+index df0cd48f8f85b1850c40ee9c0bd6e5496b201435..3a47a4f0335f70e7702a4c7dde06fb9cdd2c4a14 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
-@@ -297,6 +297,18 @@ pub fn of_descriptor(
+@@ -297,6 +297,12 @@ pub fn of_descriptor(
      let mut d = rt::RenderPipelineDescriptor::new(rt::StageSource::Function(vertex));
      d.fragment = fragment;
      fields(&mut d, desc).map_err(refused)?;
-+    // O1 cannot blend R32 float path coverage. Keep the last coverage value
-+    // at overlapping edges so QuartzCore can still build the path pipeline.
-+    if cfg!(target_os = "android")
-+        && desc.fragment.is_some_and(|f| f.name().starts_with("path_") && f.name().ends_with("_lph"))
-+        && std::env::var("IDROID_MALI_PARTIAL").as_deref() == Ok("1")
-+    {
-+        if let Some(a) = &mut d.color_attachments[2] {
-+            if a.pixel_format == rt::PixelFormat::R32Float {
-+                a.blending_enabled = false;
-+            }
++    // All pipelines in the pass must match the memoryless coverage attachment.
++    if let Some(a) = &mut d.color_attachments[2] {
++        if super::descriptor::mali_coverage(a.pixel_format) {
++            a.pixel_format = rt::PixelFormat::R16Float;
 +        }
 +    }
      let mut formats = [0; 8];

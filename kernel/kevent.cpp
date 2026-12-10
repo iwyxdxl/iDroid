@@ -1,10 +1,12 @@
 #include "kevent.h"
 
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -72,6 +74,7 @@ struct Knote {
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
+  bool waiting_connect;
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
@@ -525,9 +528,22 @@ void kick_timers() {
   queue_wake(&g_timer_seq, false);
 }
 
+// Linux reports EPOLLHUP on a fresh TCP socket. Network.framework installs
+// EVFILT_READ before connectx and treats that premature EOF as a failed attempt.
+bool unbound_tcp(int fd) {
+  int protocol;
+  socklen_t len = sizeof protocol;
+  if (getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &len) || protocol != IPPROTO_TCP) return false;
+  sockaddr_storage addr{};
+  len = sizeof addr;
+  if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len)) return false;
+  if (addr.ss_family == AF_INET) return reinterpret_cast<sockaddr_in*>(&addr)->sin_port == 0;
+  return addr.ss_family == AF_INET6 && reinterpret_cast<sockaddr_in6*>(&addr)->sin6_port == 0;
+}
+
 void epoll_arm(int i) {
   Knote& k = g_knotes[i];
-  if (k.in_epoll) return;
+  if (k.in_epoll || k.waiting_connect) return;
   k.in_epoll = true;
   update_epoll(static_cast<int>(k.kev.ident));
 }
@@ -657,9 +673,11 @@ int apply(int kq, const Kev& c) {
       case EVFILT_READ:
       case EVFILT_WRITE:
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
+        k.waiting_connect = unbound_tcp(static_cast<int>(c.ident));
         epoll_arm(i);
         break;
-      case EVFILT_SOCK:  // armed by socket_connecting, after connect starts
+      case EVFILT_SOCK:
+        k.waiting_connect = true;
         break;
       case EVFILT_USER:
         if (c.fflags & NOTE_TRIGGER) activate(i);
@@ -1262,7 +1280,9 @@ void socket_connecting(int fd) {
   KevHold h;
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
-    if (k.used && k.kev.ident == uint64_t(fd) && k.kev.filter == EVFILT_SOCK) epoll_arm(i);
+    if (!k.used || !k.waiting_connect || k.kev.ident != uint64_t(fd)) continue;
+    k.waiting_connect = false;
+    epoll_arm(i);
   }
 }
 

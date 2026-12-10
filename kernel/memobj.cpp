@@ -558,9 +558,12 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   if (!size) return 0;
   if (!vm::range_in_guest(src, size) || !vm::range_in_guest(dst, size)) return 1;
 
-  // Small, unaligned, or overlapping copies go straight to memmove.
+  // Replacing a shared destination with a private snapshot disconnects its file and
+  // aliases. IconServices would remap an empty store.index immediately after copying it.
+  MapInfo target;
   if (size < kCowMinSize || (src & (vm::kPage - 1)) || (dst & (vm::kPage - 1)) ||
-      (size & (vm::kPage - 1)) || (src < dst + size && dst < src + size)) {
+      (size & (vm::kPage - 1)) || (src < dst + size && dst < src + size) ||
+      !map_info(dst, &target) || target.shared || dst + size > target.hi) {
     prepare_write(dst, size);
     memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
     return 0;

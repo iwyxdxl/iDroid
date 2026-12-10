@@ -12,15 +12,15 @@ import (
 
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
-// launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v3\n"
+// launchd.plist.orig on the next `fwprep data` or `fwprep job`.
+const launchdPruneVersion = "p1-2-v4\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
 // Apple Watch/Vision companion services, always-crashing daemons, background telemetry /
 // proactive / Duet schedulers, and non-essential system services (HomeKit, Siri/AI,
 // cellular/telephony, iCloud/Apple ID/Store/Wallet, Find My/Health, Screen Time/MDM,
-// Continuity/AirDrop, widgets/Spotlight) that no foreground iOS app depends on.
+// Continuity/AirDrop, Spotlight) that no foreground iOS app depends on.
 //
 // Daemons whose live clients retry-loop on bootstrap_look_up or break Home Screen boot
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
@@ -232,8 +232,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.mediaanalysisd",
 	"com.apple.photoanalysisd",
 
-	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.chronod",
+	// Spotlight / Accessibility / Background indexers.
 	"com.apple.searchd",
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
@@ -255,6 +254,7 @@ var launchdDisabledLabels = []string{
 //   videos kept the screen black for about 25 s.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
+	"com.apple.chronod", // SpringBoard requests WidgetKit timelines through this service.
 }
 
 // Non-default system wallpaper and StandBy (Ambient) Poster extensions removed from
@@ -496,5 +496,15 @@ func jobCmd(args []string) error {
 	if *root == "" || fl.NArg() != 0 {
 		usage()
 	}
-	return ensureOwnJobs(*root)
+	return prepareLaunchd(*root)
+}
+
+func prepareLaunchd(root string) error {
+	if err := pruneLaunchdCache(root); err != nil {
+		return err
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		return err
+	}
+	return disableDaemons(filepath.Join(root, "private/var/db/com.apple.xpc.launchd"))
 }

@@ -783,6 +783,19 @@ index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201
  #[test]
  fn a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them() {
      let fill = |fill: Option<(u64, u64)>, copies: &[(u64, u64)]| Plan {
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index d7e51033c8ddd41330ad71dea4641ce2750312bc..0b1a25faf37a93119c138235507385a076be5486 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2423;
++pub const SEMANTICS_VERSION: u32 = 2424;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
 index 5e8a7a5ad142192542c45982b8524ace3c4eb94f..8ce22f52ba176b075cb6bf38f2a23e5b4c8ebeee 100644
 --- a/crates/metal2vulkan/src/lower/fragment/color.rs
@@ -815,3 +828,27 @@ index 5e8a7a5ad142192542c45982b8524ace3c4eb94f..8ce22f52ba176b075cb6bf38f2a23e5b
      }
      cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
      let io = &mut cx.families.stage_io.interface;
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index 60005d6d89564f2b413c891ec3010422f256547b..8e25d7bd33e1800ca5f7a6fb6f726f1d2fcb74eb 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -2416,6 +2416,19 @@ fn output_part(
+         Some(count) => below_count(cx, fb, part, count)?,
+         None => part,
+     };
++    // Mercury writes zero alpha alongside lit RGB on parts of its opaque wallpaper.
++    // O1 composites those pixels additively unless the poster supplies full alpha.
++    let part = if cfg!(target_os = "android")
++        && o.color == Some(0)
++        && o.link.form.lanes == 4
++        && cx.entry.ep.name.to_string() == "celosia::fragmentShader"
++        && std::env::var("IDROID_MALI_PARTIAL").as_deref() == Ok("1")
++    {
++        let ones = ops::splat(fb, o.link.form, u64::from(1.0f32.to_bits()))?;
++        fb.vector_shuffle(part, ones, &[0, 1, 2, 7])?
++    } else {
++        part
++    };
+     let part = match o.color {
+         Some(color) => match (
+             cx.plan.families.stage_io.words_written.get(&color).copied(),

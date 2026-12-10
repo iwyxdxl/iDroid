@@ -58,15 +58,24 @@ The build needs no firmware: the private IOGPU framework the bundle links agains
 
 ## Xiaomi 15S Pro (Xring O1)
 
-On `dijun` with SoC model `O1`, the app sets `IDROID_MALI_PARTIAL=1` for both the
-probe and the GPU host. On the proprietary Mali-G925 driver without
+On `dijun` with SoC model `O1`, the app sets `IDROID_MALI_PARTIAL=1` for the
+probe, GPU host and ikernel. On the proprietary Mali-G925 driver without
 `VK_EXT_robustness2`, the runtime leaves unused descriptor slots unbound. Shaders
 that dynamically access a null texture still need hardware support. The guest runs
-at 60 Hz with Core Animation luma boost and backdrop compute disabled. For `fixed_frag_lph` passes without
-attachment feedback, the translator approximates destination alpha as opaque.
-Translucent effects can look different. For QuartzCore's `path_*_lph` shaders,
-attachment 2 keeps the last R32Float coverage value because this driver cannot
-blend it. Overlapping path edges can render differently.
+at 60 Hz with Core Animation luma boost and backdrop compute disabled. An RGBA16Float
+framebuffer keeps destination alpha in the color attachment during compositing.
+WebKit's GPU process also uses single-plane RGBA16Float for transparent `b3a8`
+tiles so a gradient can read the destination alpha without second-plane feedback.
+This increases tile storage from five to eight bytes per pixel before alignment.
+The translator preserves RGB and sets alpha to one for Mercury's
+`celosia::fragmentShader` wallpaper output to avoid clipping highlights in the
+desktop compositor.
+
+For remaining two-plane `fixed_frag_lph` passes without attachment feedback, the
+translator approximates destination alpha as opaque. Translucent effects can look
+different. QuartzCore accumulates signed path coverage in memoryless attachment 2.
+The runtime and matching pipelines use R16Float there because this driver cannot
+blend R32Float.
 
 ## In the app
 
