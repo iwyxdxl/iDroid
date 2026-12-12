@@ -302,6 +302,7 @@ struct Client {
   uint64_t key = 0;
   std::string name = "?";  // its process, for the log
   bool draws_poster = false;
+  bool compositor = false;
   int connections = 0;
   int calls = 0;  // in flight
   std::atomic<bool> closed{false};  // its close has begun: no call starts
@@ -1035,6 +1036,8 @@ class Host {
     c.name = std::to_string(cred.pid) + " " + name;
     // Linux comm keeps only the first 15 bytes of MercuryPosterExtension.
     c.draws_poster = !strcmp(name, "MercuryPosterEx");
+    // backboardd can import the poster before its first present or while the panel is blank.
+    c.compositor = !strcmp(name, "backboardd");
   }
 
   Client* new_client(int peer) {
@@ -2270,17 +2273,13 @@ class Host {
       if (it != surfaces_.end()) it->second.poster = true;
       return;
     }
-    if (d.usage != kShaderRead || d.pixel_format != kBgra8) return;
+    if (!c.compositor || d.usage != kShaderRead || d.pixel_format != kBgra8) return;
 
     // Core Animation draws the poster opaque and then source-over. Nonzero RGB
-    // at zero alpha gets added twice. Only the holder of the display surface
-    // should sample it as opaque; leave the producer and shared pixels alone.
-    std::lock_guard<std::mutex> presents(present_lock_);
+    // at zero alpha gets added twice. Make only the compositor's view opaque.
     std::lock_guard<std::mutex> hold(surface_lock_);
     auto it = surfaces_.find(texture.iosurface_id);
     if (it == surfaces_.end() || !it->second.poster) return;
-    auto screen = surfaces_.find(shown_surface_);
-    if (screen == surfaces_.end() || !screen->second.holds.count(c.id)) return;
     d.swizzle = kRgbOne;
     memcpy(message.data(), &texture, sizeof texture);
     VERBOSE("opaque poster view of surface %u", texture.iosurface_id);
