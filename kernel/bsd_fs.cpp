@@ -23,7 +23,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <string_view>
 
 #include "darwin.h"
 #include "log.h"
@@ -261,20 +260,6 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
   if (own) d::set_owner(dst, -1, proc::cred().euid, proc::cred().egid, false, true);
   else d::set_owner(dst, -1, guest.st_uid, guest.st_gid, false, true);
   return 0;
-}
-
-// WebKit publishes immutable response bodies by linking Blobs/<hash> into Records.
-// Android can deny the link even inside the app's own cache. WebKit still commits
-// the metadata, leaving a cache hit without its body on the next launch.
-bool network_cache_blob(const char* src, const char* dst) {
-  const char* cache = strstr(src, "/NetworkCache/");
-  if (!cache) return false;
-  const char* blobs = strstr(cache, "/Blobs/");
-  if (!blobs || strncmp(src, dst, blobs - src) != 0) return false;
-  std::string_view record(dst + (blobs - src));
-  if (!record.starts_with("/Records/") || !record.ends_with("-blob")) return false;
-  struct stat st;
-  return lstat(src, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 uint32_t vnode_type(mode_t m) {
@@ -789,7 +774,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & d::AT_REMOVEDIR_);
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = host(rmd ? rmdir(hp) : unlink(hp));
+      *out = host(rmd ? rmdir(hp) : path::unlink_file(hp));
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -814,11 +799,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_linkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp)) ||
           (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
-      int r = link(hp, hp2);
-      *out = host(r);
-      if (r < 0 && (errno == EACCES || errno == EPERM) && network_cache_blob(hp, hp2)) {
-        e = clone_tree(hp, hp2, false);
-        *out = e ? Sys::fail(e) : Sys::ok();
+      if (link(hp, hp2) == 0) *out = Sys::ok();
+      else {
+        e = path::link_fallback(hp, hp2, errno);
+        *out = e ? Sys::fail(d::err(e)) : Sys::ok();
       }
       return true;
     }
