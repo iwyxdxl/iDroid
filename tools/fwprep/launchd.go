@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v16\n"
+const launchdPruneVersion = "p1-2-v17\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -179,7 +179,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.gamed",
 	"com.apple.gamepolicyd",
 	"com.apple.passd",
-	"com.apple.financed",
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
 
@@ -192,7 +191,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.healthd",
 
 	// Screen Time / Family Controls / MDM / Device Configuration.
-	"com.apple.ScreenTimeAgent",
 	"com.apple.ScreenTimeSettingsAgent",
 	"com.apple.UsageTrackingAgent",
 	"com.apple.FamilyControlsAgent",
@@ -302,6 +300,9 @@ var launchdDisabledLabels = []string{
 //	com.apple.mobileassetd: duetexpertd has it make the data vault of its
 //	DuetExpertCenterAsset first (MAEnsureDataVault), and aborts when that fails: without
 //	mobileassetd duetexpertd ends on a breakpoint each time it starts.
+//	com.apple.financed, com.apple.ScreenTimeAgent: the Wallet and Screen Time widgets
+//	open their Core Data stores over XPC. Without these services they retry until
+//	chronod's watchdog terminates the extensions.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -325,6 +326,8 @@ var launchdReenabledLabels = []string{
 	"com.apple.jetpackassetd",
 	"com.apple.duetexpertd",
 	"com.apple.mobileassetd",
+	"com.apple.financed",
+	"com.apple.ScreenTimeAgent",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
