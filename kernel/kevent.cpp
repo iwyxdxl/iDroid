@@ -1191,23 +1191,27 @@ int kq_from_fd(int fd) {
 }
 
 // Keep the knotes until the last descriptor is gone. Only that close retires the queue.
-int release_queue_fd(int fd) {
+void release_queue_fd(int fd) {
   for (auto& entry : g_queue_fds) {
     if (entry.fd != fd) continue;
     int queue = entry.queue;
     entry = g_queue_fds.back();
     g_queue_fds.pop_back();
     Kq& q = g_kqs[queue];
-    if (q.fd != fd) return -1;
+    if (q.fd != fd) return;
     for (auto other : g_queue_fds) {
       if (other.queue != queue) continue;
       q.fd = other.fd;
-      return -1;
+      return;
     }
     q.fd = -2;  // -1 is reserved for workloops and workqueues.
-    return queue;
+    for (uint16_t cur = q.knote_head; cur;) {
+      int i = cur - 1;
+      cur = g_knotes[i].kq_next;
+      if (g_knotes[i].edge_fd >= 0) drop(i);
+    }
+    return;
   }
-  return -1;
 }
 
 int workq_kq() {
@@ -1678,15 +1682,11 @@ int fd_closed(int fd) {
       break;
     }
   }
-  int queue = release_queue_fd(fd);
+  release_queue_fd(fd);
   set_sock_connecting(fd, false);
   forget_socket(fd);
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
-    if (queue >= 0 && k.used && k.kq == queue && k.edge_fd >= 0) {
-      drop(i);
-      continue;
-    }
     if (!k.used || k.dying || k.kev.ident != uint64_t(fd)) continue;
     if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE && k.kev.filter != EVFILT_SOCK) continue;
     if (k.busy) {
@@ -1765,6 +1765,11 @@ bool watch_network(int fd) {
   ev.events = EPOLLIN;
   ev.data.u64 = kNetworkEvent;
   return epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) == 0;
+}
+
+bool is_kqueue(int fd) {
+  KevHold h;
+  return kq_from_fd(fd) >= 0;
 }
 
 trap::Sys kqueue_create() {

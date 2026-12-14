@@ -11,6 +11,7 @@
 namespace idroid::kevent {
 
 trap::Sys kqueue_create();
+bool is_kqueue(int fd);
 // Register the process's NECP notification source on the existing epoll thread.
 bool watch_network(int fd);
 // A new stream socket: its read and write filters stay quiet until socket_ready (a connect,
