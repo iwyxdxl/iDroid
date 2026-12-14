@@ -16,6 +16,7 @@
 #include <climits>
 #include <cstring>
 #include <ctime>
+#include <vector>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -96,7 +97,7 @@ struct Knote {
 struct Kq {
   bool used;
   bool workq;
-  int fd;  // the eventfd that stands for this kqueue in the fd table
+  int fd;  // one live descriptor for signal_kq; dup shares the same eventfd
   std::atomic<uint32_t> seq;
   std::atomic<uint32_t> waiters;
   uint16_t knote_head;  // 1-based head of knotes attached to this Kq (0 = empty)
@@ -1180,10 +1181,32 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
   return n;
 }
 
+struct QueueFd { int fd, queue; };
+std::vector<QueueFd> g_queue_fds;
+
 int kq_from_fd(int fd) {
-  if (fd < 0) return -1;
-  for (int i = 0; i < g_kq_end; ++i)
-    if (g_kqs[i].used && g_kqs[i].fd == fd) return i;
+  for (auto entry : g_queue_fds)
+    if (entry.fd == fd) return entry.queue;
+  return -1;
+}
+
+// Keep the knotes until the last descriptor is gone. Only that close retires the queue.
+int release_queue_fd(int fd) {
+  for (auto& entry : g_queue_fds) {
+    if (entry.fd != fd) continue;
+    int queue = entry.queue;
+    entry = g_queue_fds.back();
+    g_queue_fds.pop_back();
+    Kq& q = g_kqs[queue];
+    if (q.fd != fd) return -1;
+    for (auto other : g_queue_fds) {
+      if (other.queue != queue) continue;
+      q.fd = other.fd;
+      return -1;
+    }
+    q.fd = -2;  // -1 is reserved for workloops and workqueues.
+    return queue;
+  }
   return -1;
 }
 
@@ -1548,12 +1571,18 @@ void socket_waiting(int fd) {
   }
 }
 
-void socket_duplicated(int from, int to) {
+void fd_duplicated(int from, int to) {
   if (from == to) return;
   // A nonblocking connect has already left g_waiting, even before it has a peer.
-  if (g_nwaiting_atomic.load(std::memory_order_acquire) == 0 && !ever_tracked_fd(from) && !ever_tracked_fd(to))
+  if (from < kSockBits && to < kSockBits && g_nwaiting_atomic.load(std::memory_order_acquire) == 0 &&
+      !ever_tracked_fd(from) && !ever_tracked_fd(to))
     return;
   KevHold h;
+  release_queue_fd(to);
+  if (int queue = kq_from_fd(from); queue >= 0) {
+    g_queue_fds.push_back({to, queue});
+    mark_tracked_fd(to);
+  }
   forget_socket(to);
   bool started = connect_started(from);
   if (started) mark_tracked_fd(to);
@@ -1598,9 +1627,10 @@ void socket_ready(int fd) {
   arm_waiting(fd, false);
 }
 
-void socket_gone(int fd) {
-  if (g_nwaiting_atomic.load(std::memory_order_acquire) == 0 && !ever_tracked_fd(fd)) return;
+void fd_gone(int fd) {
+  if (fd < kSockBits && g_nwaiting_atomic.load(std::memory_order_acquire) == 0 && !ever_tracked_fd(fd)) return;
   KevHold h;
+  release_queue_fd(fd);
   forget_socket(fd);
   set_sock_connecting(fd, false);
 }
@@ -1648,10 +1678,7 @@ int fd_closed(int fd) {
       break;
     }
   }
-  // A later socket may reuse this kqueue's fd. Don't signal the socket or
-  // close it in a forked child. -1 is reserved for workloops and workqueues.
-  int queue = kq_from_fd(fd);
-  if (queue >= 0) g_kqs[queue].fd = -2;
+  int queue = release_queue_fd(fd);
   set_sock_connecting(fd, false);
   forget_socket(fd);
   for (int i = 0; i < g_knote_end; ++i) {
@@ -1700,10 +1727,11 @@ void reset_after_fork() {
   }
   g_knote_end = 0;
   g_free_knote_hint = 0;
+  for (auto entry : g_queue_fds) close(entry.fd);
+  g_queue_fds.clear();
   for (int i = 0; i < g_kq_end; ++i) {
     Kq& q = g_kqs[i];
     if (!q.used) continue;
-    if (q.fd >= 0) close(q.fd);
     q.used = false;
     q.workq = false;
     q.fd = -1;
@@ -1749,6 +1777,7 @@ trap::Sys kqueue_create() {
     g_kqs[i].used = true;
     g_kqs[i].workq = false;
     g_kqs[i].fd = fd;
+    g_queue_fds.push_back({fd, i});
     g_kqs[i].knote_head = 0;
     g_kqs[i].waiters.store(0, std::memory_order_relaxed);
     if (i >= g_kq_end) g_kq_end = i + 1;
