@@ -2980,6 +2980,13 @@ uint64_t num_of(const Value& d, const char* key) {
   return v && v->t == Value::kNumber ? v->integer() : 0;
 }
 
+void surface_extended_pixels(const Value& d, iosurface::Plane& plane) {
+  plane.extended_right = static_cast<uint32_t>(num_of(d, "IOSurfacePlaneExtendedPixelsOnRight"));
+  plane.extended_bottom = static_cast<uint32_t>(num_of(d, "IOSurfacePlaneExtendedPixelsOnBottom"));
+  plane.extended_left = static_cast<uint32_t>(num_of(d, "IOSurfacePlaneExtendedPixelsOnLeft"));
+  plane.extended_top = static_cast<uint32_t>(num_of(d, "IOSurfacePlaneExtendedPixelsOnTop"));
+}
+
 bool surface_props(const std::string& ser, iosurface::Props* p) {
   Value d;
   if (!parse_matching(ser, &d) || d.t != Value::kDict) return false;
@@ -2998,6 +3005,7 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
     for (const Value& pl : planes->arr) {
       if (p->plane_count >= 4 || pl.t != Value::kDict) break;
       iosurface::Plane& o = p->planes[p->plane_count++];
+      surface_extended_pixels(pl, o);
       o.width = num_of(pl, "IOSurfacePlaneWidth");
       o.height = num_of(pl, "IOSurfacePlaneHeight");
       if (const Value* bv = pl.get("IOSurfacePlaneBase"); bv && bv->t == Value::kNumber) {
@@ -3012,6 +3020,7 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
       o.element_height = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementHeight"));
     }
   }
+  if (!p->plane_count) surface_extended_pixels(d, p->planes[0]);
   return true;
 }
 

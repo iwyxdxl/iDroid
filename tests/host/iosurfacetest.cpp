@@ -130,6 +130,33 @@ static void check(bool ok, const char* what) {
   }
 }
 
+static void check_extended_pixels(const iosurface::Props& p, const char* what) {
+  std::vector<uint64_t> out;
+  std::vector<uint8_t> made, found;
+  if (iosurface::method(0, {}, "", &p, out, made) != 0 || made.size() < 0x1c) {
+    check(false, what);
+    return;
+  }
+  uint32_t id;
+  memcpy(&id, made.data() + 0x18, sizeof id);
+  const uint64_t release[6] = {id};
+  const uint32_t records = p.plane_count ? p.plane_count : 1;
+  bool ok = made.size() == 0x88 + records * 0x98;
+  for (uint32_t i = 0; ok && i < records; ++i) {
+    const auto& pl = p.planes[i];
+    const uint32_t edges[] = {pl.extended_right, pl.extended_bottom, pl.extended_left, pl.extended_top};
+    ok = !memcmp(made.data() + 0x110 + i * 0x98, edges, sizeof edges);
+  }
+  if (iosurface::method(4, {id}, "", nullptr, out, found) == 0) {
+    ok = ok && found == made;
+    iosurface::trap(5, release);
+  } else {
+    ok = false;
+  }
+  iosurface::trap(5, release);
+  check(ok, what);
+}
+
 int main() {
   // 514x514 RGBA with 32-byte aligned stride (2080) and tight last-row alloc_size (513*2080 + 514*4).
   {
@@ -729,6 +756,35 @@ int main() {
 
       const uint64_t a[6] = {id};
       iosurface::trap(5, a);  // its last reference, and its files (ios-<id> and ios-<id>-kv)
+    }
+
+    {
+      // The decoder writes a 160x160 tile around a smaller visible rectangle.
+      iosurface::Props tile{};
+      tile.width = 124;
+      tile.height = 156;
+      tile.pixel_format = 0x34323066;  // 420f
+      tile.plane_count = 2;
+      tile.planes[0] = {124, 156, 0, 160, 25600, 1, 1, 1};
+      tile.planes[1] = {62, 78, 25600, 160, 12800, 2, 1, 1};
+      tile.planes[0].extended_right = 36;
+      tile.planes[0].extended_bottom = 4;
+      tile.planes[1].extended_right = 18;
+      tile.planes[1].extended_bottom = 2;
+      check_extended_pixels(tile, "create and lookup keep independent luma and chroma borders");
+
+      iosurface::Props bgra{};
+      bgra.width = bgra.height = 16;
+      bgra.pixel_format = 0x42475241;
+      bgra.bytes_per_row = 128;
+      bgra.alloc_size = 20 * 128;
+      check_extended_pixels(bgra, "row padding alone does not imply extended pixels");
+      bgra.offset = 128 + 8;
+      bgra.planes[0].extended_right = 14;
+      bgra.planes[0].extended_bottom = 3;
+      bgra.planes[0].extended_left = 2;
+      bgra.planes[0].extended_top = 1;
+      check_extended_pixels(bgra, "create and lookup keep all four non-planar borders in record zero");
     }
 
     // method(35) failing to allocate a port must not leak a global surface reference.

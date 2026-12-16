@@ -646,9 +646,15 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
   b[0x63] = p.element_height;
   u32(0x64, p.cache_mode);
   u64(0x78, 0x100001000ull + id);  // trace id
-  for (uint32_t i = 0; i < p.plane_count; ++i) {
+  for (uint32_t i = 0; i < n; ++i) {
     size_t o = 0x88 + i * 0x98ull;
     const Plane& pl = p.planes[i];
+    // IOSurfaceRoot lookup on macOS 27 returns edges in record 0 even for non-planar images.
+    u32(o + 0x88, pl.extended_right);
+    u32(o + 0x8c, pl.extended_bottom);
+    u32(o + 0x90, pl.extended_left);
+    u32(o + 0x94, pl.extended_top);
+    if (!p.plane_count) break;
     u64(o + 0x00, pl.width);
     u64(o + 0x08, pl.height);
     u64(o + 0x10, pl.base);

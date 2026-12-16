@@ -22,6 +22,7 @@ struct Plane {
   uint8_t element_width, element_height;
   uint64_t base = 0;  // IOSurfacePlaneBase: byte offset of plane backing start (<= offset when extended pixels exist)
   bool has_base = false;
+  uint32_t extended_right = 0, extended_bottom = 0, extended_left = 0, extended_top = 0;
 };
 
 // The creation properties that decide a surface's layout (0: derive it).
