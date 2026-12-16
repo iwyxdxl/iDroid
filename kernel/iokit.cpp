@@ -1720,6 +1720,18 @@ uint64_t frames_now_ns() {
 }
 uint64_t frames_now_ms() { return frames_now_ns() / 1000000; }
 
+std::atomic<uint64_t> last_touch_ns{0};
+
+// Pace the producer before its next swap. Waiting in show_swaps would leave
+// already rendered frames queued and delay the previous surface's release.
+void pace_preview() {
+  const uint64_t preview = iosurface::preview_ns();
+  if (!preview || hostlink::g_refresh_hz <= 30) return;
+  static PreviewPacer pacer;
+  const uint64_t wait = pacer.wait_ns(frames_now_ns(), preview, last_touch_ns.load(std::memory_order_relaxed));
+  if (wait >= 1000) usleep(wait / 1000);
+}
+
 // --log frames: once a second while swaps come, how many were shown, and how long they stood
 // behind the swaps before them and then waited for their pictures (mean and longest).
 void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
@@ -2174,6 +2186,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   if (finger >= 5 || phase > 3) return;
   auto& f = g_fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
+  last_touch_ns.store(frames_now_ns(), std::memory_order_relaxed);
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
   f.down = phase < 2;
@@ -2985,6 +2998,7 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
   if (!parse_matching(ser, &d) || d.t != Value::kDict) return false;
   *p = {};
   p->width = num_of(d, "IOSurfaceWidth");
+  p->camera_preview = num_of(d, "IDroidCameraPreview") == 1;
   p->height = num_of(d, "IOSurfaceHeight");
   p->bytes_per_row = num_of(d, "IOSurfaceBytesPerRow");
   p->offset = num_of(d, "IOSurfaceOffset");
@@ -3735,6 +3749,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
           oscal[0] = g_panel_on->load(std::memory_order_acquire);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
+          pace_preview();
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
         } else if (selector == 5 && inband.size() >= 0xac) {  // SwapEnd(swap state)

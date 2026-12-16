@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <ctime>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -76,6 +77,7 @@ struct KvStripe {
 static_assert(sizeof(KvStripe) == 64);
 
 struct Table {
+  std::atomic<uint64_t> preview_ns;
   shm::Lock lock;
   uint32_t next_id;
   Surface s[kMaxSurfaces];
@@ -92,6 +94,7 @@ struct Local {
   int refs;
   uint32_t busy;  // in-flight KV ops retaining this mapping across a concurrent detach
   bool in_ram;
+  bool camera_preview;
   uint64_t ram_at;
 };
 struct OrphanMapping {
@@ -505,7 +508,8 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
 
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
 // its part of the surface RAM from `ram_at`.
-bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
+bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram, uint64_t ram_at,
+            bool camera_preview = false) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (auto& l : g_local)
     if (l.id == id) { l.refs++; *out = l; return true; }
@@ -539,7 +543,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     return false;
   }
   memobj::bump_maps_gen();
-  g_local.push_back({id, addr, len, 1, 0, in_ram, ram_at});
+  g_local.push_back({id, addr, len, 1, 0, in_ram, camera_preview, ram_at});
   *out = g_local.back();
   return true;
 }
@@ -972,8 +976,11 @@ void port_gone(uint32_t id) { drop_global(id); }
 
 void init() {
   if (!g) g = shm::make<Table>();
+  new (&g->preview_ns) std::atomic<uint64_t>(0);
   g->next_id = 1;
 }
+
+uint64_t preview_ns() { return g->preview_ns.load(std::memory_order_relaxed); }
 
 // How many refused creates this process has logged: allocation failures, and the compressed
 // formats WebKit is expected to retry as linear, each with a limit of its own. A new process
@@ -1111,7 +1118,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         return kIOReturnNoMemory;
       }
       Local l;
-      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) {
+      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at, p.camera_preview)) {
         drop_global(id);
         create_failed("cannot map its memory", p, kIOReturnNoMemory);
         return kIOReturnNoMemory;
@@ -1314,6 +1321,11 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
       // is given, and what a CPU writes under it the GPU reads at its next use.
       if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
+      if (index == 3 && !read_only && l.camera_preview && word(l, kStOnGpu)->load(std::memory_order_relaxed)) {
+        timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        g->preview_ns.store(ts.tv_sec * 1000000000ull + ts.tv_nsec, std::memory_order_relaxed);
+      }
       uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
       if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
       return 0;

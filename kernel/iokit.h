@@ -39,6 +39,23 @@ void reset_after_fork();
 // Allocate the built-in display state once, before the first guest fork.
 void init_panel_power();
 
+// The camera provider delivers at most 30 frames/s, but adjacent arrivals
+// can straddle a display tick. Allow one early swap without shifting the
+// schedule, so an already camera-paced viewfinder need not wait.
+struct PreviewPacer {
+  static constexpr uint64_t period = 1000000000ull / 30;
+  uint64_t slot = 0;
+
+  uint64_t wait_ns(uint64_t now, uint64_t preview, uint64_t touch) {
+    if (!preview || now - preview >= 3 * period || now - touch < 750000000) {
+      slot = 0;
+      return 0;
+    }
+    slot = now > slot + 2 * period ? now - period : slot + period;
+    return slot > now ? slot - now : 0;
+  }
+};
+
 // Override the platform serial number (IOPlatformSerialNumber and DeviceTree serial-number)
 // reported by IOKit. Empty or null keeps the registry's default.
 void set_serial(const char* serial);

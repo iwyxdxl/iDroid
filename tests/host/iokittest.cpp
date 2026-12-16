@@ -158,6 +158,7 @@ static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
 
 namespace iosurface {
+uint64_t preview_ns() { return 0; }
 bool hold(uint32_t id, Props* out, void** base) {
   if (!out || !base) return false;
   if (id == 9) {
@@ -493,6 +494,18 @@ static void* use_services(void* arg) {
 }
 
 static void test_swap() {
+  iokit::PreviewPacer pacer;
+  constexpr uint64_t now = 2000000000;
+  expect("first preview", pacer.wait_ns(now, now, 0), 0);
+  expect("early preview", pacer.wait_ns(now + 25000000, now, 0), 0);
+  expect("next preview on time", pacer.wait_ns(now + 66666666, now, 0), 0);
+  expect("one early swap", pacer.wait_ns(now + 76666666, now, 0), 0);
+  expect("pace excess swaps", pacer.wait_ns(now + 86666666, now, 0), 13333333);
+  expect("touch releases pacing", pacer.wait_ns(now + 90000000, now, now), 0);
+  expect("preview hint expired", pacer.wait_ns(now + 100000000, now, 0), 0);
+  expect("no preview", pacer.wait_ns(now + 110000000, 0, 0), 0);
+  expect("resume with a fresh slot", pacer.wait_ns(now + 120000000, now + 120000000, 0), 0);
+
   using Result = gpulink::SwapResult;
   auto check = [](bool ready, bool shown, bool copy, bool signaled, Result want, int calls) {
     int order = 0;

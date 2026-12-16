@@ -1162,6 +1162,28 @@ int main() {
         p.pixel_format = 0x42475241;
         std::vector<uint64_t> out;
         std::vector<uint8_t> ram_made, kv_made;
+        for (bool preview : {false, true}) {
+          iosurface::Props surface = p;
+          surface.camera_preview = preview;
+          std::vector<uint8_t> made;
+          check(iosurface::method(0, {}, "", &surface, out, made) == 0 && made.size() >= 0x28,
+                "create preview test surface");
+          if (made.size() < 0x28) continue;
+          uint64_t base, size, at, length;
+          uint32_t id;
+          memcpy(&base, made.data(), 8);
+          memcpy(&id, made.data() + 0x18, 4);
+          memcpy(&size, made.data() + 0x20, 8);
+          const uint64_t write[6] = {id}, read[6] = {id, 1};
+          iosurface::trap(3, write);
+          check(!iosurface::preview_ns(), "unimported surface has no effect on display pacing");
+          check(iosurface::pages_for_gpu(id, base, size, &at, &length), "import preview test surface");
+          iosurface::trap(3, read);
+          check(!iosurface::preview_ns(), "a read does not publish a preview");
+          iosurface::trap(3, write);
+          check((iosurface::preview_ns() != 0) == preview, "only a marked GPU preview publishes on write");
+          iosurface::trap(5, write);
+        }
         check(iosurface::method(0, {}, "", &p, out, ram_made) == 0 && ram_made.size() >= 0x28 &&
                   iosurface::method(0, {}, "", &p, out, kv_made) == 0 && kv_made.size() >= 0x1c,
               "create in-ram and KV surfaces for non-blocking g->lock check");

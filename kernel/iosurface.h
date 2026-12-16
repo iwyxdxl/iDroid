@@ -32,7 +32,11 @@ struct Props {
   uint8_t element_width, element_height;
   Plane planes[4];
   uint64_t offset = 0;  // IOSurfaceOffset: byte offset of visible pixel (0, 0) for single-plane surfaces
+  bool camera_preview = false;
 };
+
+// Last write to a camera preview surface already in use by the GPU, on CLOCK_MONOTONIC.
+uint64_t preview_ns();
 
 // Derives missing stride/size fields and checks that explicit strides and sizes hold every row's elements.
 bool layout(Props& p);

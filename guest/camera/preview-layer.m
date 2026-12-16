@@ -26,7 +26,7 @@ extern OSStatus BWCMSampleBufferCreateCopyWithNewPixelBuffer(
     NSDictionary *attributes = @{(id)kCVPixelBufferWidthKey: @(width),
                                  (id)kCVPixelBufferHeightKey: @(height),
                                  (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-                                 (id)kCVPixelBufferIOSurfacePropertiesKey: [NSDictionary dictionary]};
+                                 (id)kCVPixelBufferIOSurfacePropertiesKey: @{@"IDroidCameraPreview": @1}};
     CVPixelBufferPoolRef pool = NULL;
     if (CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)attributes, &pool)) return NULL;
     if (_pool) CVPixelBufferPoolRelease(_pool);
