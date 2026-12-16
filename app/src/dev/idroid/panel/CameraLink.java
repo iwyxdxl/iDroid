@@ -136,6 +136,10 @@ final class CameraLink implements Closeable {
             if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return;
             socket.setSoTimeout(5000);
             int mode = socket.getInputStream().read();
+            if (mode == 8) {
+                VideoEncoderLink.serve(socket);
+                return;
+            }
             if (mode != 5 && mode != 6 && mode != 7) return;
             socket.setSoTimeout(0);
             client = new Client(socket, mode == 7, mode == 6);
