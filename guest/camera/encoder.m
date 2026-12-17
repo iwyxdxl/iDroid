@@ -31,18 +31,29 @@ struct Encoder {
   uint8_t *pixels;
   dispatch_queue_t queue;
   dispatch_semaphore_t slots;
+  atomic_int failure;
 };
 
 static bool transfer(int fd, void *bytes, size_t count, bool sendFrame) {
   uint8_t *p = bytes;
   while (count) {
-    ssize_t n = sendFrame ? write(fd, p, count) : read(fd, p, count);
+    // ikernel suppresses SIGPIPE on send when the Android codec disconnects.
+    ssize_t n = sendFrame ? send(fd, p, count, 0) : read(fd, p, count);
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) return false;
     p += n;
     count -= n;
   }
   return true;
+}
+
+// Replies carry no frame identifiers. After a partial transfer the next reply
+// can no longer be paired with a source timestamp.
+static OSStatus failSession(struct Encoder *e, OSStatus status) {
+  int first = 0;
+  if (!atomic_compare_exchange_strong(&e->failure, &first, status)) return first;
+  shutdown(e->socket, SHUT_RDWR);
+  return status;
 }
 
 static int invalidate(CFTypeRef object) {
@@ -191,15 +202,22 @@ static int encode(CFTypeRef object, void *source, CVPixelBufferRef pixel, CMTime
   // Don't stall upstream processing on a codec round trip. Bound the number
   // of outstanding replies and preserve submission order through flush.
   dispatch_semaphore_wait(e->slots, DISPATCH_TIME_FOREVER);
-  if (!sendPixel(e, pixel, sync)) {
+  OSStatus failure = atomic_load(&e->failure);
+  if (!failure && !sendPixel(e, pixel, sync))
+    failure = failSession(e, kVTVideoEncoderMalfunctionErr);
+  if (failure) {
     dispatch_semaphore_signal(e->slots);
-    return kVTVideoEncoderMalfunctionErr;
+    return failure;
   }
   if (flags) *flags = kVTEncodeInfo_Asynchronous;
   dispatch_async(e->queue, ^{
     @autoreleasepool {
       CMSampleBufferRef sample = NULL;
-      OSStatus status = receiveSample(e, pts, duration, &sample);
+      OSStatus status = atomic_load(&e->failure);
+      if (!status) {
+        status = receiveSample(e, pts, duration, &sample);
+        if (status) status = failSession(e, status);
+      }
       emit(e->session, source, status, kVTEncodeInfo_Asynchronous, sample);
       if (sample) CFRelease(sample);
       dispatch_semaphore_signal(e->slots);
@@ -211,7 +229,7 @@ static int encode(CFTypeRef object, void *source, CVPixelBufferRef pixel, CMTime
 static int complete(CFTypeRef object, CMTime until) {
   struct Encoder *e = CMBaseObjectGetDerivedStorage(object);
   dispatch_sync(e->queue, ^{});
-  return 0;
+  return atomic_load(&e->failure);
 }
 
 static int create(OSType type, CFAllocatorRef allocator, CFTypeRef *out) {
@@ -229,6 +247,7 @@ static int create(OSType type, CFAllocatorRef allocator, CFTypeRef *out) {
   if (!rc) {
     struct Encoder *e = CMBaseObjectGetDerivedStorage(*out);
     e->socket = -1;
+    atomic_init(&e->failure, 0);
   }
   return rc;
 }

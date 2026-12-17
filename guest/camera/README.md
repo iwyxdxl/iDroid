@@ -34,6 +34,11 @@ three continuous frames, the capture pool can grow from six to eighteen
 buffers on demand. This gives the synchronous codec probe another 400 ms
 at 30 fps before the provider starts dropping input. The guest supplies the
 sample timestamps and drains the queue before completing the recording.
+The bridge pairs replies with frames in submission order. A failed transfer
+or invalid reply ends the session and reports the error for the remaining
+frames and the final drain. Pausing the activity keeps the session open.
+Closing the camera link disconnects all encoder sessions.
+
 Run `python3 spikes/camera/test-encoder.py --package dev.idroid.panel` with
 the app in front to test two hardware sessions, keyframes and chroma order
 without opening either lens. The first session pauses for longer than the
