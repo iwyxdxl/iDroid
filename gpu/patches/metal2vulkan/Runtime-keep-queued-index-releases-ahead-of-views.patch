@@ -21,14 +21,14 @@ queued and drained the releases in twelve of twelve runs afterwards.
 Upstream-Status: Pending
 Signed-off-by: iwyxdxl <iwyxdxl@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/memory.rs     |  14 +-
+ crates/metal2vulkan-runtime/src/memory.rs     |  17 ++-
  .../src/tests/free_windows.rs                 | 124 +++++++++++++-----
  .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
  crates/metal2vulkan/src/cache/mod.rs          |   2 +-
- 4 files changed, 109 insertions(+), 32 deletions(-)
+ 4 files changed, 112 insertions(+), 32 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 3a1ac02278adf2a58e0a27dcd840652f38293456..f3809aa44621c13a1eab36adf17bbd4c69285cba 100644
+index 0dd3441248ca1dd078ebd90de5277584e16fbd69..b4bb29c03c2900d9e1d0fe5f11488504b0b84829 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -1295,6 +1295,9 @@ struct State {
@@ -66,7 +66,7 @@ index 3a1ac02278adf2a58e0a27dcd840652f38293456..f3809aa44621c13a1eab36adf17bbd4c
                  break 'given true;
              }
              let own;
-@@ -3317,6 +3322,10 @@ fn ripe<'a, T>(
+@@ -3318,6 +3323,10 @@ fn ripe<'a, T>(
          state.set_behind(&core.counters, slot, 0);
          return (state, None);
      };
@@ -74,10 +74,20 @@ index 3a1ac02278adf2a58e0a27dcd840652f38293456..f3809aa44621c13a1eab36adf17bbd4c
 +    if last {
 +        state.handing_off_release = true;
 +    }
-     let free = frees.then(|| state.free_begin(&core.pool.counters));
+     let free = (slot == OWNED).then(|| state.free_begin(&core.pool.counters));
      core.pool.awaiting.store(true, Ordering::SeqCst);
      drop(state);
 @@ -3337,6 +3346,9 @@ fn ripe<'a, T>(
+     if slot == HELD && items.front().is_some_and(before) {
+         let at = items.partition_point(before);
+         items.insert(at, (item, wait));
++        if last {
++            state.handing_off_release = false;
++        }
+         return (state, None);
+     }
+     if over {
+@@ -3349,6 +3361,9 @@ fn ripe<'a, T>(
          state.free_end(&core.pool.counters, id);
          core.pool.changed.notify_all();
      }
@@ -88,19 +98,19 @@ index 3a1ac02278adf2a58e0a27dcd840652f38293456..f3809aa44621c13a1eab36adf17bbd4c
      queue(&mut state).push_front((item, wait));
      let behind = match unsubmitted {
 diff --git a/crates/metal2vulkan-runtime/src/tests/free_windows.rs b/crates/metal2vulkan-runtime/src/tests/free_windows.rs
-index 7895ae5186f659e52f069900922fc6165e6bcb3e..9511c959ab98c3a3380a84bfd31a5405755770d5 100644
+index 6b5cb485155dc2bf7b3f757591789a6af1425f37..1cb2bfb7c2e1bf75ebd6d598c0c9f84789eed78e 100644
 --- a/crates/metal2vulkan-runtime/src/tests/free_windows.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/free_windows.rs
-@@ -22,6 +22,8 @@
- //!   (`Pool::gate_release`); the texture's drop, the image's last holder, gives its index's
- //!   release to the queue, which the block-maker thread takes out to weigh (`Pool::gate_held`),
+@@ -24,6 +24,8 @@
  //!   and then releases the image: the image's release waits in the queue for that command buffer.
-+//! - (d) A texture view's last reader retires while the block-maker thread has taken the
+ //! - (d) A last image holder gives back an older mark while the maker checks a later
+ //!   release. The image's long block is reusable before the later work can run.
++//! - (e) A texture view's last reader retires while the block-maker thread has taken the
 +//!   index out of the queue. The views still have to follow the index.
  //!
  //! `llvm-as` assembles the fixtures; without it the tests skip visibly.
  
-@@ -32,7 +34,7 @@ use crate::tests::command::on_device::{each_device, finished, shared_event, with
+@@ -34,7 +36,7 @@ use crate::tests::command::on_device::{each_device, finished, shared_event, with
  use crate::tests::labels::Label;
  use crate::{
      AllocationId, CommandBuffer, CommandQueue, ComputePipelineState, Device, IndexClass,
@@ -109,7 +119,7 @@ index 7895ae5186f659e52f069900922fc6165e6bcb3e..9511c959ab98c3a3380a84bfd31a5405
  };
  use std::sync::mpsc;
  use std::thread;
-@@ -283,38 +285,10 @@ fn every_device_keeps_an_image_whose_views_mark_crossed_a_commit_under_reaching_
+@@ -285,38 +287,10 @@ fn every_device_keeps_an_image_whose_views_mark_crossed_a_commit_under_reaching_
          let read = state(name, &device, &library, "ab_read");
          let pool = &device.core().pool;
          settle(&device);
@@ -149,8 +159,8 @@ index 7895ae5186f659e52f069900922fc6165e6bcb3e..9511c959ab98c3a3380a84bfd31a5405
          let wait = |at: &mpsc::Receiver<()>, what: &str| {
              (at.recv_timeout(PATIENCE)).unwrap_or_else(|_| panic!("{name}: {what} at its gate"))
          };
-@@ -372,3 +346,93 @@ fn every_device_keeps_an_image_whose_views_mark_crossed_a_commit_under_reaching_
-         );
+@@ -455,3 +429,93 @@ fn every_device_returns_a_late_image_before_a_later_commit_finishes() {
+         assert_eq!(device.loss(), None, "{name}: the device");
      });
  }
 +
@@ -244,11 +254,11 @@ index 7895ae5186f659e52f069900922fc6165e6bcb3e..9511c959ab98c3a3380a84bfd31a5405
 +    ((arrived, gate), at, go)
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 26c57163571475daa2da9078a88cb220c55f0849..043fe7040221bd0a8fe82cde8c180a2595bc24cc 100644
+index c721a0b26a98151c7231490902da67cf8012ab0a..7566298dccd6a18f99e7f34f7a85aec6331f4943 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -527,6 +527,7 @@ labels! {
-     FreeWindowGiveBacks = "free_window_give_backs",
+@@ -528,6 +528,7 @@ labels! {
+     FreeWindowLateImage = "free_window_late_image",
      FreeWindowMark = "free_window_mark",
      FreeWindowTake = "free_window_take",
 +    FreeWindowViews = "free_window_views",
@@ -256,15 +266,15 @@ index 26c57163571475daa2da9078a88cb220c55f0849..043fe7040221bd0a8fe82cde8c180a25
      HalfSimdReductions = "half_simd_reductions",
      HandlerOrders = "handler_orders",
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 0c946563ba82eeb5af50c12c2e3fe4ddeab3ec10..206ba7245e1575609063d1ef7f4b7934222cfb55 100644
+index f73a1bd5ffb31ccd1e86f45857c9aec467df8df8..d26d2bcf5924412a6e44380c6c30fa5247c37cad 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 636;
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 637;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2633;
-+pub const RUNTIME_VERSION: u32 = 2634;
+-pub const RUNTIME_VERSION: u32 = 2638;
++pub const RUNTIME_VERSION: u32 = 2639;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
