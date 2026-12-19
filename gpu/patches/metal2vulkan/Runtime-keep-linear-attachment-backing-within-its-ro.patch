@@ -67,10 +67,10 @@ index 4825d7ed19a8daad7af74113893d0444ef03352c..b8ef7797dfec95b165d8134f3d1a0a69
                  free_backing(core, backing);
              }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 26c57163571475daa2da9078a88cb220c55f0849..0ef1ed0d499a862174394478a62bf4974ed35e16 100644
+index d6e70cfc3a256440e22247602c9b7eaf1db73fd4..2713af5c5429e556bc6f6591d6507077f8ede45f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -918,6 +918,7 @@ labels! {
+@@ -919,6 +919,7 @@ labels! {
      ResolveColor = "resolve_color",
      ResolveDepth = "resolve_depth",
      ResolveOver = "resolve_over",
@@ -145,7 +145,7 @@ index c7063690fe749c76874378630910492039fcd3a6..52f9fd5ccba89ad5c745af9e3e92ec65
      /// validation layer off reads it (probe `resolve_depth_planes.m` in the conformance crate):
      /// a 4-sample `RGBA8Unorm` colour cleared to [`CLEAR`] beside a 4-sample `Depth32Float` depth
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..cee3eb6819a1e91acab77311a88b5e3a0190fb00 100644
+index c82733e9aa197b2888b381eaf5716d9c0f5e5a10..bffb1de1803195357c9261feab154eafbb2378a3 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -889,20 +889,20 @@ struct Resolving {
@@ -368,7 +368,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..cee3eb6819a1e91acab77311a88b5e3a
                  return Err(Unmade::Unfit(OverCause::RenderReach));
              }
              // SAFETY: the image is the device's, unbound, made for the dma-buf's handle; the
-@@ -8632,14 +8625,14 @@ pub(crate) trait TextureObject {
+@@ -8634,14 +8627,14 @@ pub(crate) trait TextureObject {
      /// over a buffer of the runtime's own memory whose linear image takes none (its linear tiling
      /// does not render its format, or its subresource reaches past its own rows or its buffer),
      /// where its plan's optimal image does, resolves into its resolve image (`Resolved`, made at
@@ -385,7 +385,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..cee3eb6819a1e91acab77311a88b5e3a
      /// [`Refusal::AttachmentPlace`] past a texture over a buffer's one level and slice;
      /// [`Error::Vulkan`] where its resolve image cannot be made; as [`attachment`] of no depth
      /// plane for the rest, so a 3D texture is [`Gap::RenderPass`] of
-@@ -8670,10 +8663,14 @@ pub(crate) trait TextureObject {
+@@ -8672,10 +8665,14 @@ pub(crate) trait TextureObject {
              return Err(gap());
          };
          let (d, shape, plan) = &resolving.made;
@@ -404,7 +404,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..cee3eb6819a1e91acab77311a88b5e3a
          }
          let (buffer, region) = named.region(unit, d).ok_or_else(gap)?;
          // As `attachment_view` refuses a place past the texture's one level and slice.
-@@ -8687,8 +8684,8 @@ pub(crate) trait TextureObject {
+@@ -8689,8 +8686,8 @@ pub(crate) trait TextureObject {
          }
          let core = &object.core;
          let mut kept = lock(&resolving.image);
@@ -415,7 +415,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..cee3eb6819a1e91acab77311a88b5e3a
              None => {
                  // SAFETY: the device is live, and the texture's plan checked the image's usage
                  // against its image format query for the shape (`Plan::resolves`).
-@@ -8697,13 +8694,20 @@ pub(crate) trait TextureObject {
+@@ -8699,13 +8696,20 @@ pub(crate) trait TextureObject {
                          .map_err(|unmade| unmade.error(d))?;
                  core.counters.rise(Gauge::ResolveImages);
                  core.counters.rise_by(Gauge::ResolveImageBytes, bytes);
@@ -439,7 +439,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..cee3eb6819a1e91acab77311a88b5e3a
                  let range = vk::ImageSubresourceRange {
                      aspect_mask: vk::ImageAspectFlags::COLOR,
                      base_mip_level: 0,
-@@ -8713,12 +8717,12 @@ pub(crate) trait TextureObject {
+@@ -8715,12 +8719,12 @@ pub(crate) trait TextureObject {
                  };
                  let identity = vk::ComponentMapping::default();
                  let kind = vk::ImageViewType::TYPE_2D;
@@ -458,7 +458,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..cee3eb6819a1e91acab77311a88b5e3a
              }
          };
          let attachment = Attachment {
-@@ -8734,11 +8738,11 @@ pub(crate) trait TextureObject {
+@@ -8736,11 +8740,11 @@ pub(crate) trait TextureObject {
              // under unified image layouts.
              home: core.home(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
              extent: [d.width, d.height],
@@ -472,7 +472,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..cee3eb6819a1e91acab77311a88b5e3a
          };
          let texel = u64::from(unit.bytes);
          let copy = ResolveCopy {
-@@ -11282,6 +11286,23 @@ mod explicit_in_block_tests {
+@@ -11284,6 +11288,23 @@ mod explicit_in_block_tests {
          let ok = bind_in_block(0x10000, 0x200000, Some(294_912), Some(294_912));
          assert_eq!(unfit_explicit_in_block(&laid, &req, false, ok), None);
  
@@ -497,15 +497,15 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..cee3eb6819a1e91acab77311a88b5e3a
          assert_eq!(
              unfit_explicit_in_block(&laid, &req, false, short_reach),
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 0c946563ba82eeb5af50c12c2e3fe4ddeab3ec10..206ba7245e1575609063d1ef7f4b7934222cfb55 100644
+index e07c982fd96763bc3ef05687b99ce820f682c919..0c8fdf2818d55f64dfce4ed707d796d799e72fe9 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 636;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2633;
-+pub const RUNTIME_VERSION: u32 = 2634;
+-pub const RUNTIME_VERSION: u32 = 2637;
++pub const RUNTIME_VERSION: u32 = 2638;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
