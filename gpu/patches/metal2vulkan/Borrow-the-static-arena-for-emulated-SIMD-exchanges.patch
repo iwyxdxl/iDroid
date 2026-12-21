@@ -1,0 +1,572 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iwyxdxl <iwyxdxl@gmail.com>
+Date: Mon, 21 Dec 2026 05:07:58 +0800
+Subject: [PATCH] Borrow the static arena for emulated SIMD exchanges
+
+When even one emulated SIMD group would exceed the workgroup limit, reuse a static word arena large enough for every legal local size. Preserve the live words across each exchange, including predicated lanes and loop votes. Lay out one component at a time with the physical workgroup size as pitch. The original separate scratch path keeps its dispatch bound.
+
+Bump the translation cache version and check shared data and masked half4 sums on the interpreter and device.
+
+Signed-off-by: iwyxdxl <iwyxdxl@gmail.com>
+Upstream-Status: Pending
+---
+ .../metal2vulkan-devtools/src/full_arena.ll   |  48 +++++++
+ crates/metal2vulkan-devtools/src/lib.rs       |   3 +
+ .../src/tests/deep_threadgroups.rs            |  46 ++++++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ crates/metal2vulkan/src/lower/access/local.rs |   2 +-
+ crates/metal2vulkan/src/lower/simd/mod.rs     |  21 ++-
+ .../metal2vulkan/src/lower/simd/workgroup.rs  | 123 +++++++++++++++---
+ .../src/tests/engine_simd_emulated.rs         |  79 ++++++-----
+ 9 files changed, 263 insertions(+), 62 deletions(-)
+ create mode 100644 crates/metal2vulkan-devtools/src/full_arena.ll
+
+diff --git a/crates/metal2vulkan-devtools/src/full_arena.ll b/crates/metal2vulkan-devtools/src/full_arena.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..78b9c5d4fe9c6b4966aa33f4bfe99a232777bd86
+--- /dev/null
++++ b/crates/metal2vulkan-devtools/src/full_arena.ll
+@@ -0,0 +1,48 @@
++; SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++source_filename = "full_arena.metal"
++@words = internal addrspace(3) global [8192 x i32] undef, align 8
++declare <4 x half> @air.simd_sum.v4f16(<4 x half>) convergent
++declare void @air.wg.barrier(i32, i32) convergent
++
++define void @full_arena(ptr addrspace(1) %out, i32 %t) {
++entry:
++  %slot = mul i32 %t, 5
++  %p = getelementptr inbounds [8192 x i32], ptr addrspace(3) @words, i32 0, i32 %slot
++  %tag = add i32 %t, 1000
++  store i32 %tag, ptr addrspace(3) %p, align 4
++  %offset = add i32 %slot, 1
++  %q = getelementptr inbounds [8192 x i32], ptr addrspace(3) @words, i32 0, i32 %offset
++  store <4 x i32> <i32 7, i32 11, i32 13, i32 17>, ptr addrspace(3) %q, align 4
++  call void @air.wg.barrier(i32 2, i32 1)
++  %bit = and i32 %t, 1
++  %active = icmp eq i32 %bit, 0
++  br i1 %active, label %reduce, label %join
++reduce:
++  %a = call fast <4 x half> @air.simd_sum.v4f16(<4 x half> <half 1.0, half 2.0, half 3.0, half 4.0>)
++  %b = call fast <4 x half> @air.simd_sum.v4f16(<4 x half> %a)
++  %v = extractelement <4 x half> %b, i32 3
++  %u = fptoui half %v to i32
++  br label %join
++join:
++  %sum = phi i32 [ %u, %reduce ], [ 0, %entry ]
++  call void @air.wg.barrier(i32 2, i32 1)
++  %other = xor i32 %t, 1
++  %index = mul i32 %other, 5
++  %r = getelementptr inbounds [8192 x i32], ptr addrspace(3) @words, i32 0, i32 %index
++  %x = load i32, ptr addrspace(3) %r, align 4
++  %extra = add i32 %index, 4
++  %s = getelementptr inbounds [8192 x i32], ptr addrspace(3) @words, i32 0, i32 %extra
++  %y = load i32, ptr addrspace(3) %s, align 4
++  %z = add i32 %x, %y
++  %answer = add i32 %z, %sum
++  %o = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %t
++  store i32 %answer, ptr addrspace(1) %o, align 4
++  ret void
++}
++
++!air.kernel = !{!0}
++!0 = !{ptr @full_arena, !1, !2}
++!1 = !{}
++!2 = !{!3, !4}
++!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
++!4 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"t"}
+diff --git a/crates/metal2vulkan-devtools/src/lib.rs b/crates/metal2vulkan-devtools/src/lib.rs
+index 897832f4eb1ecc656c3dc1d9c4b8a7f9b45b9c15..a8c143e8954c1d47bb96426ccf85f66b2b6aa721 100644
+--- a/crates/metal2vulkan-devtools/src/lib.rs
++++ b/crates/metal2vulkan-devtools/src/lib.rs
+@@ -35,6 +35,9 @@ use std::process::Stdio;
+ 
+ pub mod fuzz;
+ pub mod half_simd_reductions;
++
++/// A 32 KiB threadgroup array live across two masked half4 sums.
++pub const FULL_ARENA: &str = include_str!("full_arena.ll");
+ pub mod instructions;
+ pub mod linked_signatures;
+ pub mod litmus;
+diff --git a/crates/metal2vulkan-runtime/src/tests/deep_threadgroups.rs b/crates/metal2vulkan-runtime/src/tests/deep_threadgroups.rs
+index c6082f0379856903cc181bae5965019f59c58aac..a83a87fd2e1d3a714b5605f8a2dbaa2227bea75f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/deep_threadgroups.rs
++++ b/crates/metal2vulkan-runtime/src/tests/deep_threadgroups.rs
+@@ -47,13 +47,51 @@ mod on_device {
+             }
+             Err(error) => panic!("simd_ops: {error:?}"),
+         };
+-        let library = Library::from_air(&bitcode).expect("the library");
+-        let function = library.function("simd_sum_k").expect("the kernel");
++        run_deep(&bitcode, "simd_sum_k", Label::DeepThreadgroups, 0, want);
++    }
++
++    /// Two masked half4 sums with a full 32 KiB array. Every invocation checks the first
++    /// and last words of its neighbour's slot, including the lanes outside the reductions.
++    #[test]
++    fn every_device_preserves_a_full_arena_across_simd_sums() {
++        let bitcode = match llvm_assemble_text(metal2vulkan_devtools::FULL_ARENA) {
++            Ok(bitcode) => bitcode,
++            Err(AssembleError::Missing(why)) => {
++                eprintln!("SKIPPED: {why}");
++                return;
++            }
++            Err(error) => panic!("full_arena: {error:?}"),
++        };
++        run_deep(
++            &bitcode,
++            "full_arena",
++            Label::DeepThreadgroupsFullArena,
++            32 * 1024,
++            |t| {
++                let sum = if t % 2 == 0 { 16 * 16 * 4 } else { 0 };
++                1000 + (t ^ 1) + 17 + sum
++            },
++        );
++    }
++
++    fn run_deep(
++        bitcode: &[u8],
++        entry: &str,
++        label: Label,
++        shared_bytes: u32,
++        want: fn(u32) -> u32,
++    ) {
++        let library = Library::from_air(bitcode).expect("the library");
++        let function = library.function(entry).expect("the kernel");
+         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
+             FunctionDescriptor::new(function),
+         ));
+         let out_len = u64::from(DEPTH * 4);
+-        each_device(Label::DeepThreadgroups, |name, _, device| {
++        each_device(label, |name, _, device| {
++            if device.core().limits.max_shared_memory < shared_bytes {
++                eprintln!("SKIPPED: {name} cannot hold the {shared_bytes}-byte array");
++                return;
++            }
+             let state = device
+                 .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+@@ -91,7 +129,7 @@ mod on_device {
+                 }
+             }
+             assert!(wrong.is_empty(), "{name}: words differ: {wrong:?}");
+-            println!("{name}: one threadgroup of [1, 1, {DEPTH}], Metal's simdgroup sums");
++            println!("{name}: one threadgroup of [1, 1, {DEPTH}], {entry}");
+         });
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 490ab4c7a49326b2592729fc5f93bec879a07f6a..75ca4007eab24efd730ac7216c77a430dbdf48b6 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -365,6 +365,7 @@ labels! {
+     DeclaredStorageElements = "declared_storage_elements",
+     DeclaredStorageElementsInDraws = "declared_storage_elements_in_draws",
+     DeepThreadgroups = "deep_threadgroups",
++    DeepThreadgroupsFullArena = "deep_threadgroups_full_arena",
+     DeepThreadgroupsGridWords = "deep_threadgroups_grid_words",
+     DeepThreadgroupsLiteralSizes = "deep_threadgroups_literal_sizes",
+     DefaultSamplePositions = "default_sample_positions",
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index c3034eb9923113b6b89fbc69ebb58a6f81dd4f86..271a834737f09d695ae377812d43ad46f62dca76 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2509;
++pub const SEMANTICS_VERSION: u32 = 2510;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
+index eec4a9146259cd1fff6d144efd77712cd7753e56..7d6d5ddf7535a8301e843a761a4ad84b45621738 100644
+--- a/crates/metal2vulkan/src/lower/access/local.rs
++++ b/crates/metal2vulkan/src/lower/access/local.rs
+@@ -931,7 +931,7 @@ pub(crate) fn choose_words(cx: &mut SelectCx<'_>, tier: crate::device::subgroup:
+     if vote && tier != Tier::Emulated {
+         room = room.saturating_sub(u64::from(crate::lower::simd::divergent::VOTE_BYTES));
+     }
+-    let scratch = (tier == Tier::Emulated && simd.exchange_words > 0)
++    let scratch = (tier == Tier::Emulated && simd.exchange_words > 0 && !simd.borrow_arena)
+         .then_some((cx.stage, simd.exchange_words));
+     room = room.saturating_sub(cx.memory.typed_shared_bytes());
+     let Some(tg) = cx.families.access.local.tg.as_mut() else {
+diff --git a/crates/metal2vulkan/src/lower/simd/mod.rs b/crates/metal2vulkan/src/lower/simd/mod.rs
+index fbd0083f17e4aa894765ef14c50c890909b383ce..e380995b4158ee2bc70af4af0a3b63e69d1d1ca4 100644
+--- a/crates/metal2vulkan/src/lower/simd/mod.rs
++++ b/crates/metal2vulkan/src/lower/simd/mod.rs
+@@ -369,6 +369,8 @@ pub struct SimdPlan {
+     /// In the `Emulated` tier, the words each lane publishes to the scratch in the widest
+     /// exchange of the function; 0 when no operation exchanges values.
+     pub exchange_words: u32,
++    /// Each exchange borrows the static threadgroup array instead of declaring a second one.
++    pub borrow_arena: bool,
+     /// The predicated walk of a kernel with a synchronization outside workgroup-uniform control
+     /// flow: an emulated site or threadgroup barrier in the `Emulated` tier, a workgroup barrier in
+     /// every other tier.
+@@ -713,7 +715,15 @@ pub fn declare(
+         return Ok(Declared {
+             lane: Some(lane),
+             size: None,
+-            emu: Some(workgroup::declare(mb, plan.stage, simd.exchange_words)?),
++            emu: Some(workgroup::declare(
++                mb,
++                plan.stage,
++                if simd.borrow_arena {
++                    0
++                } else {
++                    simd.exchange_words
++                },
++            )?),
+             vote: None,
+         });
+     }
+@@ -1308,9 +1318,16 @@ pub fn emit(
+     at: InstId,
+     s: &SimdStrategy,
+ ) -> BResult<()> {
+-    match s {
++    let emit = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>| match s {
+         SimdStrategy::Agx(a) => agx::emit(cx, fb, at, a),
+         SimdStrategy::Matrix(m) => matrix::emit(cx, fb, at, m),
+         _ => group::emit(cx, fb, at, s),
++    };
++    if cx.plan.families.simd.borrow_arena
++        && workgroup::simd_words(s).is_some_and(|words| words != 0 || cx.active.is_some())
++    {
++        workgroup::with_borrowed_arena(cx, fb, emit)
++    } else {
++        emit(cx, fb)
+     }
+ }
+diff --git a/crates/metal2vulkan/src/lower/simd/workgroup.rs b/crates/metal2vulkan/src/lower/simd/workgroup.rs
+index 6a354ca2a225c854a62831cb4d10910c2d90ec71..849a2e8e409fc9e90e75cf9e8c4e5dfff538c66a 100644
+--- a/crates/metal2vulkan/src/lower/simd/workgroup.rs
++++ b/crates/metal2vulkan/src/lower/simd/workgroup.rs
+@@ -62,8 +62,10 @@
+ //!
+ //! **Memory.** The scratch takes `4 · W · 32` bytes per simdgroup beside the kernel's own
+ //! threadgroup memory, the arena the module declares ([`arena_bytes`]: whole words and at least
+-//! `MIN_ARENA_BYTES`). [`check`] refuses a kernel whose static arena and one simdgroup's scratch
+-//! exceed `maxComputeSharedMemorySize` (`ThreadgroupMemorySize`), and the function depends on
++//! `MIN_ARENA_BYTES`). If even one simdgroup cannot fit beside a kernel's static arena,
++//! a large enough arena doubles as scratch for each exchange. All invocations save their own
++//! slot before the exchange and restore it afterwards, including inactive lanes in a predicated
++//! walk. Otherwise a kernel with separate scratch depends on
+ //! `RuntimeFact::SimdgroupEmulation{bytes_per_simdgroup, arena}`: the planner checks every
+ //! dispatch region's total (the arena with the `[[threadgroup(n)]]` lengths, and the scratch of
+ //! its simdgroups); the pipeline's `max_total_threads_per_threadgroup` is at most the threads
+@@ -152,11 +154,16 @@ const TILE_WORDS: u32 = 4;
+ /// The words one lane publishes for strategy `s`, when `s` exchanges values between lanes.
+ fn exchange_words(s: &Strategy) -> Option<u32> {
+     match s {
+-        Strategy::Simd(SimdStrategy::Group(g)) => Some(group_words(g)),
+-        Strategy::Simd(
+-            SimdStrategy::Matrix(MatrixStrategy::Mac(_))
+-            | SimdStrategy::Agx(AgxStrategy::MatMad(_)),
+-        ) => Some(TILE_WORDS),
++        Strategy::Simd(s) => simd_words(s),
++        _ => None,
++    }
++}
++
++pub(super) fn simd_words(s: &SimdStrategy) -> Option<u32> {
++    match s {
++        SimdStrategy::Group(g) => Some(group_words(g)),
++        SimdStrategy::Matrix(MatrixStrategy::Mac(_))
++        | SimdStrategy::Agx(AgxStrategy::MatMad(_)) => Some(TILE_WORDS),
+         _ => None,
+     }
+ }
+@@ -209,8 +216,8 @@ pub fn arena_bytes(arena: Option<u32>, regions: u64) -> u64 {
+ /// (`divergent::plan`, which adds the values its guards separate to the block-crossing values
+ /// `cross`; a matrix or AGX multiply-add in a divergent block publishes its live flag, and reads a
+ /// lane that is not active through the calling lane). The static arena with one simdgroup's
+-/// scratch must fit `maxComputeSharedMemorySize` (else `ThreadgroupMemorySize`). A function that
+-/// exchanges values sets the plan's exchange width and depends on
++/// scratch must fit `maxComputeSharedMemorySize` unless the arena can also hold the exchange.
++/// A function with separate scratch depends on
+ /// `RuntimeFact::SimdgroupEmulation`. An entry whose only tangled instructions are emulated sites
+ /// keeps no reconvergence mode. A kernel of
+ /// partial threadgroups with any of the tier's synchronizations is planned predicated too, its
+@@ -305,11 +312,17 @@ pub fn check(
+         // its typed threadgroup objects.
+         let arena = crate::lower::access::local::static_workgroup_bytes(cx);
+         let required = arena_bytes(arena, 0).saturating_add(per_simdgroup);
+-        crate::lower::mesh::workgroup_limit(cx).check(required)?;
+-        Some(RuntimeFact::SimdgroupEmulation {
+-            bytes_per_simdgroup: u32::try_from(per_simdgroup).unwrap_or(u32::MAX),
+-            arena,
+-        })
++        match crate::lower::mesh::workgroup_limit(cx).check(required) {
++            Ok(()) => Some(RuntimeFact::SimdgroupEmulation {
++                bytes_per_simdgroup: u32::try_from(per_simdgroup).unwrap_or(u32::MAX),
++                arena,
++            }),
++            Err(_) if can_borrow_arena(cx, per_simdgroup) => {
++                cx.families.simd.borrow_arena = true;
++                None
++            }
++            Err(e) => return Err(e),
++        }
+     };
+     if let Some(extra) = demoted {
+         divergent::demote(cross, extra);
+@@ -327,6 +340,21 @@ pub fn check(
+     Ok(())
+ }
+ 
++/// Bound the last slot for every legal local size, including a partially occupied simdgroup.
++/// Only the static word array is addressable here, not separately declared typed globals.
++fn can_borrow_arena(cx: &SelectCx<'_>, per_simdgroup: u64) -> bool {
++    let threads = cx
++        .profile
++        .fields()
++        .limits
++        .max_compute_work_group_invocations;
++    let bytes = u64::from(threads.div_ceil(SIMD_WIDTH)) * per_simdgroup;
++    cx.stage == Stage::Kernel
++        && cx.families.access.local.tg.as_ref().is_some_and(|tg| {
++            !tg.tile && tg.regions.is_empty() && tg.imageblock.is_none() && tg.static_size >= bytes
++        })
++}
++
+ /// The first synchronization of the tier (`divergent::is_sync`: an emulated site, or a
+ /// threadgroup barrier) outside workgroup-uniform control flow, as `(block, instruction)`.
+ fn divergent_site(
+@@ -441,6 +469,7 @@ pub struct Emu {
+     /// `N` are.
+     n: SValue,
+     scratch: Option<GlobalId>,
++    pitch: Option<ConstId>,
+     /// Words per lane.
+     stride: u32,
+     coherence: Coherence,
+@@ -480,7 +509,18 @@ pub(super) fn emu(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
+     Ok(Emu {
+         n,
+         several,
+-        scratch: d.scratch,
++        scratch: if cx.plan.families.simd.borrow_arena {
++            cx.decl
++                .families
++                .access
++                .local
++                .tg
++                .as_ref()
++                .and_then(|tg| tg.decl.global)
++        } else {
++            d.scratch
++        },
++        pitch: cx.plan.families.simd.borrow_arena.then_some(d.threads),
+         stride: cx.plan.families.simd.exchange_words,
+         coherence: memory_model::coherence(cx.plan),
+         sem: barrier::semantics(
+@@ -492,6 +532,35 @@ pub(super) fn emu(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
+     })
+ }
+ 
++/// All invocations reach the exchange, even those with no live operand. Synchronize both
++/// ends because a neighbour may own the preceding store or next load.
++pub(super) fn with_borrowed_arena<T>(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    exchange: impl FnOnce(&mut EmitCx<'_>, &mut FunctionBuilder<'_>) -> BResult<T>,
++) -> BResult<T> {
++    let e = emu(cx, fb)?;
++    let lane = cx.decl.families.simd.lane.ok_or_else(dangling)?;
++    let lane = fb.module().global_value(lane)?;
++    let lane = fb.load(lane, MemAccess::default())?;
++    let load = e.coherence.access(fb, MemAccess::default(), false)?;
++    let store = e.coherence.access(fb, MemAccess::default(), true)?;
++    let mut saved = Vec::with_capacity(e.stride as usize);
++    e.barrier(fb)?;
++    for i in 0..e.stride {
++        let p = e.word_ptr(fb, lane, i)?;
++        saved.push((p, fb.load(p, load)?));
++    }
++    e.barrier(fb)?;
++    let value = exchange(cx, fb)?;
++    e.barrier(fb)?;
++    for (p, word) in saved {
++        fb.store(p, word, store)?;
++    }
++    e.barrier(fb)?;
++    Ok(value)
++}
++
+ /// Whether `live` holds for some invocation of the workgroup: every invocation clears the vote
+ /// word, a workgroup barrier, each sets it where `live` holds, a barrier, each reads it, and a
+ /// barrier keeps the next exchange or vote from writing it before every invocation has read. The
+@@ -514,11 +583,18 @@ pub fn vote(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, live: SValue) ->
+         let p = fb.module().global_value(word)?;
+         return vote_at(fb, p, (sem, None), live, (zero, one));
+     }
+-    let e = emu(cx, fb)?;
+-    let zero = k(fb, 0)?;
+-    let one = k(fb, 1)?;
+-    let p = e.word_ptr(fb, zero, 0)?;
+-    vote_at(fb, p, (e.sem, e.several), live, (zero, one))
++    let vote = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>| {
++        let e = emu(cx, fb)?;
++        let zero = k(fb, 0)?;
++        let one = k(fb, 1)?;
++        let p = e.word_ptr(fb, zero, 0)?;
++        vote_at(fb, p, (e.sem, e.several), live, (zero, one))
++    };
++    if cx.plan.families.simd.borrow_arena {
++        with_borrowed_arena(cx, fb, vote)
++    } else {
++        vote(cx, fb)
++    }
+ }
+ 
+ /// [`vote`] in the word at `p`, with workgroup barriers of semantics `sem`, each under `several`
+@@ -606,7 +682,12 @@ impl Emu {
+             return Err(dangling());
+         }
+         let base = fb.module().global_value(g)?;
+-        if self.stride == 1 {
++        if let Some(pitch) = self.pitch {
++            let pitch = fb.module().const_value(pitch)?;
++            let offset = bin_k(fb, BinOp::IMul, pitch, i)?;
++            let word = fb.binary(BinOp::IAdd, lane, offset)?;
++            fb.access_chain(base, &[word])
++        } else if self.stride == 1 {
+             fb.access_chain(base, &[lane])
+         } else {
+             let i = k(fb, i)?;
+diff --git a/crates/metal2vulkan/src/tests/engine_simd_emulated.rs b/crates/metal2vulkan/src/tests/engine_simd_emulated.rs
+index 4256618feb6dc0bb204793686bb12d5b60732081..ea2bb74219e0ff0a0f7062df61beef59a8b3c0d9 100644
+--- a/crates/metal2vulkan/src/tests/engine_simd_emulated.rs
++++ b/crates/metal2vulkan/src/tests/engine_simd_emulated.rs
+@@ -21,9 +21,7 @@
+ //! it, after early returns, in branch arms, in loops with per-thread trip counts, breaks,
+ //! continues, and returns, and in the tail of a two-level break. A matrix multiply-add in a
+ //! divergent block compiles on every emulating profile (`engine_simd_partly_live` runs it), and a
+-//! kernel whose threadgroup memory and
+-//! scratch exceed `maxComputeSharedMemorySize` as `ThreadgroupMemorySize`, at compile or at plan
+-//! time. On a profile whose kernels run their simdgroups on whole subgroups (`moltenvk-m3`), a
++//! full static arena preserves its contents across emulated exchanges. On a profile whose kernels run their simdgroups on whole subgroups (`moltenvk-m3`), a
+ //! dispatch with a partial simdgroup asks for the kernel's emulated-simdgroups variant, which gives
+ //! the same reading at 1 to 32 threads. Every run takes Vulkan's barrier rule
+ //! (`BarrierRule::Vulkan`): an invocation that returned while others wait at a workgroup barrier
+@@ -38,7 +36,6 @@ use crate::cache::VariantKey;
+ use crate::device::profile::DeviceProfile;
+ use crate::device::subgroup::{SimdClass, SubgroupRequirement, Tier};
+ use crate::device::{Device, DeviceDescription};
+-use crate::error::{Error, Feature};
+ use crate::library::Library;
+ use crate::lower::dispatch::{region_bytes, LocalSizeForm};
+ use crate::lower::select::Plan;
+@@ -1502,29 +1499,23 @@ fn the_static_length_is_rounded_up_to_16_bytes_as_metal_reports_it() {
+     assert_eq!(pipe.metal_info.static_threadgroup_memory_length, 1040);
+ }
+ 
+-/// The scratch takes 128 bytes per simdgroup and word beside the kernel's threadgroup memory. A
+-/// kernel whose arena leaves less than one simdgroup's scratch is refused at compile time;
+-/// otherwise the pipeline reports the threads whose scratch fits as its maximum and its own
+-/// threadgroup memory as its static length, as Metal reports it.
++/// A full static arena lends each lane its slot for an exchange. If some simdgroups fit
++/// separately, keep the original fast path and its dispatch limit.
+ #[test]
+-fn the_scratch_must_fit_beside_the_threadgroup_memory() {
+-    // roadmap-2022: 16 KiB. An arena of exactly 16 KiB leaves nothing for the scratch.
++fn a_full_static_arena_can_hold_the_exchange_too() {
+     let Some(full) = arena_kernel(4096) else {
+         return;
+     };
+     let floor = profile("runtime-floor").expect("profile");
+-    match compile(&full, "barrier_k", &floor) {
+-        Err(Error::Unsupported(u)) => {
+-            assert_eq!(u.feature, Feature::ThreadgroupMemorySize);
+-            let needs = format!("{:?}", u.needs);
+-            assert!(
+-                needs.contains("MaxComputeSharedMemorySize")
+-                    && needs.contains("required: 16512")
+-                    && needs.contains("available: 16384"),
+-                "{needs}"
+-            );
++    let (plan, module) = typed_module(&full, "barrier_k", &floor).expect("full arena");
++    assert!(plan.families.simd.borrow_arena);
++    validate("runtime-floor", &full, "barrier_k");
++    for lanes in WIDTHS {
++        let got = run_all(&plan, &module, [64, 1, 1], lanes, None);
++        for (t, word) in (0u32..).zip(got) {
++            let next = (t & !31) | ((t + 1) & 31);
++            assert_eq!(word, (next ^ 1) * 3);
+         }
+-        other => panic!("{other:?}"),
+     }
+     // lavapipe: 32 KiB. An arena of 31 KiB leaves 1 KiB, the scratch of 8 simdgroups, which the
+     // reported static length, the kernel's own 31 KiB, does not count.
+@@ -2102,11 +2093,10 @@ fn the_emulated_simdgroups_variant_compiles_without_a_subgroup_requirement() {
+ }
+ 
+ /// The emulated tier's own limits stay refusals in the emulated-simdgroups variant. A matrix
+-/// multiply-add in a divergent block compiles in both; a kernel whose threadgroup memory leaves no
+-/// room for one simdgroup's scratch is `ThreadgroupMemorySize` at the variant's compile; and one
+-/// that leaves room for some states as its maximum the threads whose scratch fits.
++/// multiply-add in a divergent block compiles in both. The emulated variant borrows a full
++/// static arena and still caps the number of threads when using a separate scratch array.
+ #[test]
+-fn the_emulated_tiers_limits_stay_refused_for_partial_simdgroups() {
++fn the_emulated_variant_handles_a_full_arena_for_partial_simdgroups() {
+     let dev = direct();
+     let p = dev.profile();
+     let emulated = |bc: &[u8], kernel: &str| {
+@@ -2148,14 +2138,12 @@ fn the_emulated_tiers_limits_stay_refused_for_partial_simdgroups() {
+         return;
+     };
+     compile(&full, "barrier_k", p).expect("Direct");
+-    match emulated(&full, "barrier_k") {
+-        Err(Error::Unsupported(u)) => {
+-            assert_eq!(u.feature, Feature::ThreadgroupMemorySize);
+-            let needs = format!("{:?}", u.needs);
+-            assert!(needs.contains("required: 32896"), "{needs}");
+-        }
+-        other => panic!("{other:?}"),
+-    }
++    let full = emulated(&full, "barrier_k").expect("full arena");
++    assert!(!full
++        .artifact()
++        .facts
++        .iter()
++        .any(|f| matches!(f, RuntimeFact::SimdgroupEmulation { .. })));
+ 
+     // An arena of 31 KiB leaves the scratch of 8 simdgroups.
+     let Some(bc) = arena_kernel(31 * 256) else {
+@@ -2171,3 +2159,28 @@ fn the_emulated_tiers_limits_stay_refused_for_partial_simdgroups() {
+         .expect("variant pipeline");
+     assert_eq!(variant.metal_info.max_total_threads_per_threadgroup, 256);
+ }
++
++#[test]
++fn masked_half4_sums_preserve_a_full_threadgroup_arena() {
++    let Some(bc) = assemble_text("full-arena", metal2vulkan_devtools::FULL_ARENA) else {
++        return;
++    };
++    validate("lavapipe", &bc, "full_arena");
++    let profile = profile("lavapipe").expect("profile");
++    let (plan, module) = typed_module(&bc, "full_arena", &profile).expect("full arena");
++    assert!(plan.families.simd.borrow_arena);
++    assert_eq!(plan.families.simd.exchange_words, 5);
++    for lanes in WIDTHS {
++        for n in [40, 96] {
++            let got = run_all(&plan, &module, [n, 1, 1], lanes, None);
++            for (t, word) in (0u32..).zip(got) {
++                let sum = match (n, t) {
++                    _ if t % 2 == 1 => 0,
++                    (40, 32..) => 4 * 4 * 4,
++                    _ => 16 * 16 * 4,
++                };
++                assert_eq!(word, 1000 + (t ^ 1) + 17 + sum, "lane {t} of {n}");
++            }
++        }
++    }
++}

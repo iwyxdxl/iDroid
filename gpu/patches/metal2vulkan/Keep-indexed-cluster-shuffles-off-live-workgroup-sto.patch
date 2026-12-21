@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iwyxdxl <iwyxdxl@gmail.com>
+Date: Tue, 22 Dec 2026 04:13:24 +0800
+Subject: [PATCH] Keep indexed cluster shuffles off live workgroup storage
+
+On a wide subgroup, indexed shuffles left their operands in the
+first shared words of a kernel that reads its neighbour after a
+barrier. A fixed XOR tree with all lanes participating was intact.
+
+Use the existing workgroup exchanges for compute kernels with
+shared storage and indexed cluster shuffles. Keep uniform reductions
+on the subgroup path. Borrow the static array if separate scratch
+would lower the maximum group size and every lane can save its share.
+
+Cover the tier selection, shared size at the scratch boundary and
+masked reductions at whole and partial subgroup sizes.
+
+Signed-off-by: iwyxdxl <iwyxdxl@gmail.com>
+Upstream-Status: Pending
+---
+ .../src/tests/deep_threadgroups.rs            | 81 +++++++++++--------
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ crates/metal2vulkan/src/lower/select.rs       |  7 ++
+ crates/metal2vulkan/src/lower/simd/mod.rs     | 21 +++++
+ .../metal2vulkan/src/lower/simd/workgroup.rs  | 23 +++---
+ .../src/tests/engine_simd_emulated.rs         | 29 ++++---
+ .../src/tests/engine_simd_partly_live.rs      | 24 ++++++
+ 7 files changed, 128 insertions(+), 59 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/deep_threadgroups.rs b/crates/metal2vulkan-runtime/src/tests/deep_threadgroups.rs
+index a83a87fd2e1d3a714b5605f8a2dbaa2227bea75f..0c8e101e4e8bc0c6f02f99e8c84240a889ec7a93 100644
+--- a/crates/metal2vulkan-runtime/src/tests/deep_threadgroups.rs
++++ b/crates/metal2vulkan-runtime/src/tests/deep_threadgroups.rs
+@@ -47,7 +47,14 @@ mod on_device {
+             }
+             Err(error) => panic!("simd_ops: {error:?}"),
+         };
+-        run_deep(&bitcode, "simd_sum_k", Label::DeepThreadgroups, 0, want);
++        run_deep(
++            &bitcode,
++            "simd_sum_k",
++            Label::DeepThreadgroups,
++            &[DEPTH],
++            0,
++            want,
++        );
+     }
+ 
+     /// Two masked half4 sums with a full 32 KiB array. Every invocation checks the first
+@@ -62,10 +69,13 @@ mod on_device {
+             }
+             Err(error) => panic!("full_arena: {error:?}"),
+         };
++        // A partial 64-lane subgroup uses the alternate module, hiding
++        // indexed shuffle writes into the kernel's first shared words.
+         run_deep(
+             &bitcode,
+             "full_arena",
+             Label::DeepThreadgroupsFullArena,
++            &[64, DEPTH, 128],
+             32 * 1024,
+             |t| {
+                 let sum = if t % 2 == 0 { 16 * 16 * 4 } else { 0 };
+@@ -78,6 +88,7 @@ mod on_device {
+         bitcode: &[u8],
+         entry: &str,
+         label: Label,
++        depths: &[u32],
+         shared_bytes: u32,
+         want: fn(u32) -> u32,
+     ) {
+@@ -86,7 +97,6 @@ mod on_device {
+         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
+             FunctionDescriptor::new(function),
+         ));
+-        let out_len = u64::from(DEPTH * 4);
+         each_device(label, |name, _, device| {
+             if device.core().limits.max_shared_memory < shared_bytes {
+                 eprintln!("SKIPPED: {name} cannot hold the {shared_bytes}-byte array");
+@@ -95,41 +105,44 @@ mod on_device {
+             let state = device
+                 .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+-            let block = device
+-                .take_block(MemoryClass::Shared, out_len)
+-                .expect("a Shared block");
+-            let output = device
+-                .new_buffer(block.id, 0, out_len, Some(0))
+-                .expect("the output");
+             let queue = device.new_command_queue(4).expect("a queue");
+-            let command_buffer = queue.command_buffer().expect("a command buffer");
+-            let mut encoder = command_buffer
+-                .compute_command_encoder(DispatchType::Serial)
+-                .expect("an encoder");
+-            encoder.set_compute_pipeline_state(&state).expect("a state");
+-            encoder.set_buffer(Some(&output), 0, 0).expect("a buffer");
+-            encoder
+-                .dispatch_threads([1, 1, DEPTH], [1, 1, DEPTH])
+-                .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
+-            encoder.end_encoding();
+-            command_buffer.commit().expect("a commit");
+-            finished(name, &command_buffer);
+-            assert_eq!(command_buffer.error(), None, "{name}");
+-            let contents = output.contents().expect("a Shared buffer");
+-            let mut wrong = Vec::new();
+-            for t in 0..DEPTH {
+-                // SAFETY: the word lies in the buffer, which is alive, and its work completed.
+-                let got = unsafe {
+-                    (contents.as_ptr().cast::<u32>())
+-                        .add(t as usize)
+-                        .read_unaligned()
+-                };
+-                if got != want(t) {
+-                    wrong.push((t, got, want(t)));
++            for &depth in depths {
++                let out_len = u64::from(depth * 4);
++                let block = device
++                    .take_block(MemoryClass::Shared, out_len)
++                    .expect("a Shared block");
++                let output = device
++                    .new_buffer(block.id, 0, out_len, Some(0))
++                    .expect("the output");
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                let mut encoder = command_buffer
++                    .compute_command_encoder(DispatchType::Serial)
++                    .expect("an encoder");
++                encoder.set_compute_pipeline_state(&state).expect("a state");
++                encoder.set_buffer(Some(&output), 0, 0).expect("a buffer");
++                encoder
++                    .dispatch_threads([1, 1, depth], [1, 1, depth])
++                    .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
++                encoder.end_encoding();
++                command_buffer.commit().expect("a commit");
++                finished(name, &command_buffer);
++                assert_eq!(command_buffer.error(), None, "{name}");
++                let contents = output.contents().expect("a Shared buffer");
++                let mut wrong = Vec::new();
++                for t in 0..depth {
++                    // SAFETY: the word lies in the buffer, which is alive, and its work completed.
++                    let got = unsafe {
++                        (contents.as_ptr().cast::<u32>())
++                            .add(t as usize)
++                            .read_unaligned()
++                    };
++                    if got != want(t) {
++                        wrong.push((t, got, want(t)));
++                    }
+                 }
++                assert!(wrong.is_empty(), "{name}: words differ: {wrong:?}");
++                println!("{name}: one threadgroup of [1, 1, {depth}], {entry}");
+             }
+-            assert!(wrong.is_empty(), "{name}: words differ: {wrong:?}");
+-            println!("{name}: one threadgroup of [1, 1, {DEPTH}], {entry}");
+         });
+     }
+ 
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 271a834737f09d695ae377812d43ad46f62dca76..d90b5ce7f3afde9e29d03b311e204ba48e8ec6e9 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2510;
++pub const SEMANTICS_VERSION: u32 = 2511;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index ef2ce0fe7feb0202bde6cd08b4d72f02828cc9ba..b93dcca2ca925172eb3ca522b6975ab051fca0e7 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1605,6 +1605,13 @@ fn finish(
+     } else {
+         subgroup::tier(&cx.simd, stage, model)?
+     };
++    if stage == Stage::Kernel
++        && tier == Tier::Cluster32
++        && !cx.families.barrier.compute_derivatives
++        && simd::indexed_cluster_exchange(&cx, &sel.strategy)
++    {
++        tier = Tier::Emulated;
++    }
+     cx.families.simd.quad_free = quad_free;
+     // A flat grid of the call's threadgroups returns its invocations past the grid before the
+     // body (`dispatch::emit_entry`), so the rest of their workgroup cannot meet a workgroup
+diff --git a/crates/metal2vulkan/src/lower/simd/mod.rs b/crates/metal2vulkan/src/lower/simd/mod.rs
+index e380995b4158ee2bc70af4af0a3b63e69d1d1ca4..46660f638b46ddc62485608defcfbb7c253fe82e 100644
+--- a/crates/metal2vulkan/src/lower/simd/mod.rs
++++ b/crates/metal2vulkan/src/lower/simd/mod.rs
+@@ -456,6 +456,27 @@ pub fn quad_only(strategy: &[Option<Strategy>]) -> bool {
+     quad
+ }
+ 
++/// Indexed cluster shuffles can overwrite the first workgroup words with
++/// their operands. Full-group sum and product trees use constant XORs instead.
++pub fn indexed_cluster_exchange(cx: &SelectCx<'_>, strategy: &[Option<Strategy>]) -> bool {
++    let plan = &cx.families.simd;
++    if !plan.cluster_ops.contains(OpBits::SHUFFLE)
++        || crate::lower::access::local::static_workgroup_bytes(cx).is_none()
++    {
++        return false;
++    }
++    strategy.iter().enumerate().any(|(i, s)| {
++        let Some(Strategy::Simd(SimdStrategy::Group(g))) = s else {
++            return false;
++        };
++        if ValueId::from_index(i).is_some_and(|v| plan.partly_live.contains(&v)) {
++            return true;
++        }
++        cluster_ops(g).contains(OpBits::SHUFFLE)
++            && !(group::shuffle_tree(g) && matches!(g.op, GroupOp::Sum | GroupOp::Product))
++    })
++}
++
+ /// Whether [`widest_pin`] weighs a kernel for the `Emulated` tier, or the kernel keeps the
+ /// `Direct` tier's pin to the device's widest mode whatever its pressure: a kernel whose emulated
+ /// module passed the compiled stage bound is planned again keeping it (`pipeline::compile`'s stage
+diff --git a/crates/metal2vulkan/src/lower/simd/workgroup.rs b/crates/metal2vulkan/src/lower/simd/workgroup.rs
+index 849a2e8e409fc9e90e75cf9e8c4e5dfff538c66a..d4fb69cb5a35ef9d13d8553de52fc43eb09c3304 100644
+--- a/crates/metal2vulkan/src/lower/simd/workgroup.rs
++++ b/crates/metal2vulkan/src/lower/simd/workgroup.rs
+@@ -62,7 +62,7 @@
+ //!
+ //! **Memory.** The scratch takes `4 · W · 32` bytes per simdgroup beside the kernel's own
+ //! threadgroup memory, the arena the module declares ([`arena_bytes`]: whole words and at least
+-//! `MIN_ARENA_BYTES`). If even one simdgroup cannot fit beside a kernel's static arena,
++//! `MIN_ARENA_BYTES`). If separate scratch would restrict the maximum workgroup size,
+ //! a large enough arena doubles as scratch for each exchange. All invocations save their own
+ //! slot before the exchange and restore it afterwards, including inactive lanes in a predicated
+ //! walk. Otherwise a kernel with separate scratch depends on
+@@ -311,17 +311,17 @@ pub fn check(
+         // The arena the module declares (`access::local::use_arena` checked its static part) and
+         // its typed threadgroup objects.
+         let arena = crate::lower::access::local::static_workgroup_bytes(cx);
+-        let required = arena_bytes(arena, 0).saturating_add(per_simdgroup);
+-        match crate::lower::mesh::workgroup_limit(cx).check(required) {
+-            Ok(()) => Some(RuntimeFact::SimdgroupEmulation {
++        let used = arena_bytes(arena, 0);
++        let limit = crate::lower::mesh::workgroup_limit(cx);
++        if can_borrow_arena(cx, per_simdgroup, used, limit.available) {
++            cx.families.simd.borrow_arena = true;
++            None
++        } else {
++            limit.check(used.saturating_add(per_simdgroup))?;
++            Some(RuntimeFact::SimdgroupEmulation {
+                 bytes_per_simdgroup: u32::try_from(per_simdgroup).unwrap_or(u32::MAX),
+                 arena,
+-            }),
+-            Err(_) if can_borrow_arena(cx, per_simdgroup) => {
+-                cx.families.simd.borrow_arena = true;
+-                None
+-            }
+-            Err(e) => return Err(e),
++            })
+         }
+     };
+     if let Some(extra) = demoted {
+@@ -342,7 +342,7 @@ pub fn check(
+ 
+ /// Bound the last slot for every legal local size, including a partially occupied simdgroup.
+ /// Only the static word array is addressable here, not separately declared typed globals.
+-fn can_borrow_arena(cx: &SelectCx<'_>, per_simdgroup: u64) -> bool {
++fn can_borrow_arena(cx: &SelectCx<'_>, per_simdgroup: u64, used: u64, limit: u64) -> bool {
+     let threads = cx
+         .profile
+         .fields()
+@@ -350,6 +350,7 @@ fn can_borrow_arena(cx: &SelectCx<'_>, per_simdgroup: u64) -> bool {
+         .max_compute_work_group_invocations;
+     let bytes = u64::from(threads.div_ceil(SIMD_WIDTH)) * per_simdgroup;
+     cx.stage == Stage::Kernel
++        && bytes > limit.saturating_sub(used)
+         && cx.families.access.local.tg.as_ref().is_some_and(|tg| {
+             !tg.tile && tg.regions.is_empty() && tg.imageblock.is_none() && tg.static_size >= bytes
+         })
+diff --git a/crates/metal2vulkan/src/tests/engine_simd_emulated.rs b/crates/metal2vulkan/src/tests/engine_simd_emulated.rs
+index ea2bb74219e0ff0a0f7062df61beef59a8b3c0d9..e5455d1cb677a35e9e023b1d2b971117f2900573 100644
+--- a/crates/metal2vulkan/src/tests/engine_simd_emulated.rs
++++ b/crates/metal2vulkan/src/tests/engine_simd_emulated.rs
+@@ -1499,8 +1499,7 @@ fn the_static_length_is_rounded_up_to_16_bytes_as_metal_reports_it() {
+     assert_eq!(pipe.metal_info.static_threadgroup_memory_length, 1040);
+ }
+ 
+-/// A full static arena lends each lane its slot for an exchange. If some simdgroups fit
+-/// separately, keep the original fast path and its dispatch limit.
++/// A static arena can lend each lane a slot when separate scratch would limit dispatch size.
+ #[test]
+ fn a_full_static_arena_can_hold_the_exchange_too() {
+     let Some(full) = arena_kernel(4096) else {
+@@ -1517,15 +1516,19 @@ fn a_full_static_arena_can_hold_the_exchange_too() {
+             assert_eq!(word, (next ^ 1) * 3);
+         }
+     }
+-    // lavapipe: 32 KiB. An arena of 31 KiB leaves 1 KiB, the scratch of 8 simdgroups, which the
+-    // reported static length, the kernel's own 31 KiB, does not count.
+-    let Some(bc) = arena_kernel(31 * 256) else {
+-        return;
+-    };
++    // The separate exchange fits all 1024 lanes beside 28 KiB, but only
++    // 256 beside 31 KiB. Only the latter needs to borrow the arena.
+     let dev = lavapipe();
+-    let pipe = pipeline(&dev, &bc, "barrier_k");
+-    assert_eq!(pipe.metal_info.max_total_threads_per_threadgroup, 256);
+-    assert_eq!(pipe.metal_info.static_threadgroup_memory_length, 31 * 1024);
++    for (kib, borrow) in [(28, false), (31, true)] {
++        let Some(bc) = arena_kernel(kib * 256) else {
++            return;
++        };
++        let (plan, _) = typed_module(&bc, "barrier_k", dev.profile()).expect("static arena");
++        assert_eq!(plan.families.simd.borrow_arena, borrow);
++        let pipe = pipeline(&dev, &bc, "barrier_k");
++        assert_eq!(pipe.metal_info.max_total_threads_per_threadgroup, 1024);
++        assert_eq!(pipe.metal_info.static_threadgroup_memory_length, kib * 1024);
++    }
+ }
+ 
+ /// A kernel that reads a `[[threadgroup(0)]]` region declares the threadgroup arena, a `u32` array
+@@ -2094,7 +2097,7 @@ fn the_emulated_simdgroups_variant_compiles_without_a_subgroup_requirement() {
+ 
+ /// The emulated tier's own limits stay refusals in the emulated-simdgroups variant. A matrix
+ /// multiply-add in a divergent block compiles in both. The emulated variant borrows a full
+-/// static arena and still caps the number of threads when using a separate scratch array.
++/// static arena and an arena that leaves room for only part of the exchange.
+ #[test]
+ fn the_emulated_variant_handles_a_full_arena_for_partial_simdgroups() {
+     let dev = direct();
+@@ -2145,7 +2148,7 @@ fn the_emulated_variant_handles_a_full_arena_for_partial_simdgroups() {
+         .iter()
+         .any(|f| matches!(f, RuntimeFact::SimdgroupEmulation { .. })));
+ 
+-    // An arena of 31 KiB leaves the scratch of 8 simdgroups.
++    // The separate exchange would cap this variant at 256 threads.
+     let Some(bc) = arena_kernel(31 * 256) else {
+         return;
+     };
+@@ -2157,7 +2160,7 @@ fn the_emulated_variant_handles_a_full_arena_for_partial_simdgroups() {
+             &Budget::standard(),
+         )
+         .expect("variant pipeline");
+-    assert_eq!(variant.metal_info.max_total_threads_per_threadgroup, 256);
++    assert_eq!(variant.metal_info.max_total_threads_per_threadgroup, 1024);
+ }
+ 
+ #[test]
+diff --git a/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs b/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs
+index c353db3d82cc6b6736ccf8f36d7d1bdac92ea719..5a25c15fc14ad0ac99ab8137e179543e0ce0919a 100644
+--- a/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs
++++ b/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs
+@@ -434,6 +434,30 @@ fn on_tier(
+     (plan, m, words)
+ }
+ 
++#[test]
++fn only_indexed_cluster_shuffles_need_workgroup_exchange_beside_shared_words() {
++    let text = metal2vulkan_devtools::FULL_ARENA;
++    let Some(masked) = assemble_text("masked", text) else {
++        return;
++    };
++    let uniform = text
++        .replace("  br i1 %active, label %reduce, label %join\nreduce:\n", "")
++        .replace(
++            "  br label %join\njoin:\n  %sum = phi i32 [ %u, %reduce ], [ 0, %entry ]",
++            "  %sum = select i1 %active, i32 %u, i32 0",
++        );
++    let whole = assemble_text("whole", &uniform).expect("assembled the masked version");
++    let wide = wave64();
++    on_tier(&masked, "full_arena", &wide, Tier::Emulated);
++    on_tier(&whole, "full_arena", &wide, Tier::Cluster32);
++    on_tier(
++        &masked,
++        "full_arena",
++        &emulating("moltenvk-m3"),
++        Tier::Direct,
++    );
++}
++
+ /// Run each dispatch (a grid a multiple of the subgroup) on each subgroup tier and check every
+ /// thread ([`check_on`]).
+ fn check_subgroups(dispatches: &[Dispatch<'_>]) {
