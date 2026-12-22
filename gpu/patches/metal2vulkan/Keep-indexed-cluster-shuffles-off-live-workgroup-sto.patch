@@ -7,10 +7,11 @@ On a wide subgroup, indexed shuffles left their operands in the
 first shared words of a kernel that reads its neighbour after a
 barrier. A fixed XOR tree with all lanes participating was intact.
 
-Use the existing workgroup exchanges for compute kernels with
-shared storage and indexed cluster shuffles. Keep uniform reductions
-on the subgroup path. Borrow the static array if separate scratch
-would lower the maximum group size and every lane can save its share.
+Use the existing workgroup exchanges for compute kernels with shared
+storage and indexed cluster shuffles. Keep uniform reductions and
+inclusive scans on the subgroup path and invalidate cached tier
+choices. Borrow the static array if separate scratch would lower the
+maximum group size and every lane can save its share.
 
 Cover the tier selection, shared size at the scratch boundary and
 masked reductions at whole and partial subgroup sizes.
@@ -21,11 +22,11 @@ Upstream-Status: Pending
  .../src/tests/deep_threadgroups.rs            | 81 +++++++++++--------
  crates/metal2vulkan/src/cache/mod.rs          |  2 +-
  crates/metal2vulkan/src/lower/select.rs       |  7 ++
- crates/metal2vulkan/src/lower/simd/mod.rs     | 21 +++++
+ crates/metal2vulkan/src/lower/simd/mod.rs     | 22 +++++
  .../metal2vulkan/src/lower/simd/workgroup.rs  | 23 +++---
  .../src/tests/engine_simd_emulated.rs         | 29 ++++---
- .../src/tests/engine_simd_partly_live.rs      | 24 ++++++
- 7 files changed, 128 insertions(+), 59 deletions(-)
+ .../src/tests/engine_simd_partly_live.rs      | 37 +++++++++
+ 7 files changed, 142 insertions(+), 59 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/tests/deep_threadgroups.rs b/crates/metal2vulkan-runtime/src/tests/deep_threadgroups.rs
 index a83a87fd2e1d3a714b5605f8a2dbaa2227bea75f..0c8e101e4e8bc0c6f02f99e8c84240a889ec7a93 100644
@@ -155,7 +156,7 @@ index a83a87fd2e1d3a714b5605f8a2dbaa2227bea75f..0c8e101e4e8bc0c6f02f99e8c84240a8
      }
  
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 271a834737f09d695ae377812d43ad46f62dca76..d90b5ce7f3afde9e29d03b311e204ba48e8ec6e9 100644
+index 271a834737f09d695ae377812d43ad46f62dca76..becf9366977a127fac200a39e3dd92e81d3a8ffd 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -163,7 +164,7 @@ index 271a834737f09d695ae377812d43ad46f62dca76..d90b5ce7f3afde9e29d03b311e204ba4
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
 -pub const SEMANTICS_VERSION: u32 = 2510;
-+pub const SEMANTICS_VERSION: u32 = 2511;
++pub const SEMANTICS_VERSION: u32 = 2512;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -186,15 +187,16 @@ index ef2ce0fe7feb0202bde6cd08b4d72f02828cc9ba..b93dcca2ca925172eb3ca522b6975ab0
      // A flat grid of the call's threadgroups returns its invocations past the grid before the
      // body (`dispatch::emit_entry`), so the rest of their workgroup cannot meet a workgroup
 diff --git a/crates/metal2vulkan/src/lower/simd/mod.rs b/crates/metal2vulkan/src/lower/simd/mod.rs
-index e380995b4158ee2bc70af4af0a3b63e69d1d1ca4..46660f638b46ddc62485608defcfbb7c253fe82e 100644
+index e380995b4158ee2bc70af4af0a3b63e69d1d1ca4..4713c01b4b92332d3be0794c97cc994c92de289f 100644
 --- a/crates/metal2vulkan/src/lower/simd/mod.rs
 +++ b/crates/metal2vulkan/src/lower/simd/mod.rs
-@@ -456,6 +456,27 @@ pub fn quad_only(strategy: &[Option<Strategy>]) -> bool {
+@@ -456,6 +456,28 @@ pub fn quad_only(strategy: &[Option<Strategy>]) -> bool {
      quad
  }
  
 +/// Indexed cluster shuffles can overwrite the first workgroup words with
-+/// their operands. Full-group sum and product trees use constant XORs instead.
++/// their operands. With every lane active, only exclusive scans need an
++/// indexed shift before the sum or product tree's fixed exchanges.
 +pub fn indexed_cluster_exchange(cx: &SelectCx<'_>, strategy: &[Option<Strategy>]) -> bool {
 +    let plan = &cx.families.simd;
 +    if !plan.cluster_ops.contains(OpBits::SHUFFLE)
@@ -210,7 +212,7 @@ index e380995b4158ee2bc70af4af0a3b63e69d1d1ca4..46660f638b46ddc62485608defcfbb7c
 +            return true;
 +        }
 +        cluster_ops(g).contains(OpBits::SHUFFLE)
-+            && !(group::shuffle_tree(g) && matches!(g.op, GroupOp::Sum | GroupOp::Product))
++            && (!group::shuffle_tree(g) || group::exclusive(g.op))
 +    })
 +}
 +
@@ -344,10 +346,10 @@ index ea2bb74219e0ff0a0f7062df61beef59a8b3c0d9..e5455d1cb677a35e9e023b1d2b971117
  
  #[test]
 diff --git a/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs b/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs
-index c353db3d82cc6b6736ccf8f36d7d1bdac92ea719..5a25c15fc14ad0ac99ab8137e179543e0ce0919a 100644
+index c353db3d82cc6b6736ccf8f36d7d1bdac92ea719..cf9a604c496794bfe74ad4d509670f96d46f762e 100644
 --- a/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs
 +++ b/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs
-@@ -434,6 +434,30 @@ fn on_tier(
+@@ -434,6 +434,43 @@ fn on_tier(
      (plan, m, words)
  }
  
@@ -367,6 +369,19 @@ index c353db3d82cc6b6736ccf8f36d7d1bdac92ea719..5a25c15fc14ad0ac99ab8137e179543e
 +    let wide = wave64();
 +    on_tier(&masked, "full_arena", &wide, Tier::Emulated);
 +    on_tier(&whole, "full_arena", &wide, Tier::Cluster32);
++    for op in ["sum", "product"] {
++        for (kind, tier) in [
++            ("inclusive", Tier::Cluster32),
++            ("exclusive", Tier::Emulated),
++        ] {
++            let scan = format!("air.simd_prefix_{kind}_{op}");
++            for (src, expected) in [(uniform.as_str(), tier), (text, Tier::Emulated)] {
++                let bc = assemble_text(&scan, &src.replace("air.simd_sum", &scan))
++                    .expect("assembled the reduction version");
++                on_tier(&bc, "full_arena", &wide, expected);
++            }
++        }
++    }
 +    on_tier(
 +        &masked,
 +        "full_arena",
