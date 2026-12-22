@@ -8,10 +8,11 @@ first shared words of a kernel that reads its neighbour after a
 barrier. A fixed XOR tree with all lanes participating was intact.
 
 Use the existing workgroup exchanges for compute kernels with shared
-storage and indexed cluster shuffles. Keep uniform reductions and
-inclusive scans on the subgroup path and invalidate cached tier
-choices. Borrow the static array if separate scratch would lower the
-maximum group size and every lane can save its share.
+storage and indexed cluster shuffles. Keep fully active fixed-mask
+XOR shuffles, reductions and inclusive scans on the subgroup path
+and invalidate cached tier choices. Borrow the static array if
+separate scratch would lower the maximum group size and every lane
+can save its share.
 
 Cover the tier selection, shared size at the scratch boundary and
 masked reductions at whole and partial subgroup sizes.
@@ -22,11 +23,11 @@ Upstream-Status: Pending
  .../src/tests/deep_threadgroups.rs            | 81 +++++++++++--------
  crates/metal2vulkan/src/cache/mod.rs          |  2 +-
  crates/metal2vulkan/src/lower/select.rs       |  7 ++
- crates/metal2vulkan/src/lower/simd/mod.rs     | 22 +++++
+ crates/metal2vulkan/src/lower/simd/mod.rs     | 30 ++++++-
  .../metal2vulkan/src/lower/simd/workgroup.rs  | 23 +++---
- .../src/tests/engine_simd_emulated.rs         | 29 ++++---
- .../src/tests/engine_simd_partly_live.rs      | 37 +++++++++
- 7 files changed, 142 insertions(+), 59 deletions(-)
+ .../src/tests/engine_simd_emulated.rs         | 37 +++++----
+ .../src/tests/engine_simd_partly_live.rs      | 65 +++++++++++++++
+ 7 files changed, 183 insertions(+), 62 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/tests/deep_threadgroups.rs b/crates/metal2vulkan-runtime/src/tests/deep_threadgroups.rs
 index a83a87fd2e1d3a714b5605f8a2dbaa2227bea75f..0c8e101e4e8bc0c6f02f99e8c84240a889ec7a93 100644
@@ -156,7 +157,7 @@ index a83a87fd2e1d3a714b5605f8a2dbaa2227bea75f..0c8e101e4e8bc0c6f02f99e8c84240a8
      }
  
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 271a834737f09d695ae377812d43ad46f62dca76..becf9366977a127fac200a39e3dd92e81d3a8ffd 100644
+index 271a834737f09d695ae377812d43ad46f62dca76..0646b8d7155cdecffbf27905bd0ffa6b68acba94 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -164,7 +165,7 @@ index 271a834737f09d695ae377812d43ad46f62dca76..becf9366977a127fac200a39e3dd92e8
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
 -pub const SEMANTICS_VERSION: u32 = 2510;
-+pub const SEMANTICS_VERSION: u32 = 2512;
++pub const SEMANTICS_VERSION: u32 = 2513;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -187,10 +188,19 @@ index ef2ce0fe7feb0202bde6cd08b4d72f02828cc9ba..b93dcca2ca925172eb3ca522b6975ab0
      // A flat grid of the call's threadgroups returns its invocations past the grid before the
      // body (`dispatch::emit_entry`), so the rest of their workgroup cannot meet a workgroup
 diff --git a/crates/metal2vulkan/src/lower/simd/mod.rs b/crates/metal2vulkan/src/lower/simd/mod.rs
-index e380995b4158ee2bc70af4af0a3b63e69d1d1ca4..4713c01b4b92332d3be0794c97cc994c92de289f 100644
+index e380995b4158ee2bc70af4af0a3b63e69d1d1ca4..f1b3adae521dbe9eaaa1b0ec54d349a163d99ff4 100644
 --- a/crates/metal2vulkan/src/lower/simd/mod.rs
 +++ b/crates/metal2vulkan/src/lower/simd/mod.rs
-@@ -456,6 +456,28 @@ pub fn quad_only(strategy: &[Option<Strategy>]) -> bool {
+@@ -262,7 +262,7 @@ pub struct GroupPlan {
+     pub form: Form,
+     /// The combining operation of a reduction or prefix sum.
+     pub arith: Option<GroupArith>,
+-    /// The constant lane (quad broadcast), mask (quad shuffle-xor) or modulo (shuffle-and-fill)
++    /// The constant lane (quad broadcast), mask (shuffle-xor) or modulo (shuffle-and-fill)
+     /// operand.
+     pub konst: Option<u32>,
+     /// The function is a kernel whose stage takes Vulkan's quad instructions
+@@ -456,6 +456,31 @@ pub fn quad_only(strategy: &[Option<Strategy>]) -> bool {
      quad
  }
  
@@ -211,7 +221,10 @@ index e380995b4158ee2bc70af4af0a3b63e69d1d1ca4..4713c01b4b92332d3be0794c97cc994c
 +        if ValueId::from_index(i).is_some_and(|v| plan.partly_live.contains(&v)) {
 +            return true;
 +        }
++        let fixed_xor =
++            g.scope == GroupScope::Simdgroup && g.op == GroupOp::ShuffleXor && g.konst.is_some();
 +        cluster_ops(g).contains(OpBits::SHUFFLE)
++            && !fixed_xor
 +            && (!group::shuffle_tree(g) || group::exclusive(g.op))
 +    })
 +}
@@ -219,6 +232,16 @@ index e380995b4158ee2bc70af4af0a3b63e69d1d1ca4..4713c01b4b92332d3be0794c97cc994c
  /// Whether [`widest_pin`] weighs a kernel for the `Emulated` tier, or the kernel keeps the
  /// `Direct` tier's pin to the device's widest mode whatever its pressure: a kernel whose emulated
  /// module passed the compiled stage bound is planned again keeping it (`pipeline::compile`'s stage
+@@ -1257,6 +1282,9 @@ fn select_group(
+     };
+     let konst = match (g.scope, g.op) {
+         (GroupScope::Quad, GroupOp::Broadcast | GroupOp::ShuffleXor) => operand(1, 3),
++        (GroupScope::Simdgroup, GroupOp::ShuffleXor) => {
++            operand(1, u64::from(group::SIMD_WIDTH - 1))
++        }
+         (_, GroupOp::ShuffleAndFillUp | GroupOp::ShuffleAndFillDown) => operand(3, 0xFFFF),
+         _ => None,
+     };
 diff --git a/crates/metal2vulkan/src/lower/simd/workgroup.rs b/crates/metal2vulkan/src/lower/simd/workgroup.rs
 index 849a2e8e409fc9e90e75cf9e8c4e5dfff538c66a..d4fb69cb5a35ef9d13d8553de52fc43eb09c3304 100644
 --- a/crates/metal2vulkan/src/lower/simd/workgroup.rs
@@ -277,10 +300,32 @@ index 849a2e8e409fc9e90e75cf9e8c4e5dfff538c66a..d4fb69cb5a35ef9d13d8553de52fc43e
              !tg.tile && tg.regions.is_empty() && tg.imageblock.is_none() && tg.static_size >= bytes
          })
 diff --git a/crates/metal2vulkan/src/tests/engine_simd_emulated.rs b/crates/metal2vulkan/src/tests/engine_simd_emulated.rs
-index ea2bb74219e0ff0a0f7062df61beef59a8b3c0d9..e5455d1cb677a35e9e023b1d2b971117f2900573 100644
+index ea2bb74219e0ff0a0f7062df61beef59a8b3c0d9..bf8ba640c93f7c6eb11f7ea65d482892475abfd4 100644
 --- a/crates/metal2vulkan/src/tests/engine_simd_emulated.rs
 +++ b/crates/metal2vulkan/src/tests/engine_simd_emulated.rs
-@@ -1499,8 +1499,7 @@ fn the_static_length_is_rounded_up_to_16_bytes_as_metal_reports_it() {
+@@ -1469,7 +1469,7 @@ fn a_divergent_matrix_multiply_add_compiles_on_every_emulating_profile() {
+ 
+ /// `barrier_k` with its threadgroup array resized to `words` words and its stored value moved
+ /// through a `simd_shuffle_xor`, so the kernel exchanges one word per lane beside its arena.
+-fn arena_kernel(words: u32) -> Option<Vec<u8>> {
++pub(super) fn arena_source(words: u32) -> String {
+     let text = std::fs::read_to_string(engine_dir().join("simd_uniform.ll")).expect("read");
+     let text = text.replace("[128 x i32]", &format!("[{words} x i32]"));
+     let text = text.replacen(
+@@ -1483,7 +1483,11 @@ fn arena_kernel(words: u32) -> Option<Vec<u8>> {
+         1,
+     );
+     assert!(text.contains("@air.simd_shuffle_xor.u.i32(i32 %m"));
+-    assemble_text(&format!("arena-{words}"), &text)
++    text
++}
++
++fn arena_kernel(words: u32) -> Option<Vec<u8>> {
++    assemble_text(&format!("arena-{words}"), &arena_source(words))
+ }
+ 
+ /// Metal reports a kernel's static threadgroup memory rounded up to 16 bytes: an arena of 257
+@@ -1499,8 +1503,7 @@ fn the_static_length_is_rounded_up_to_16_bytes_as_metal_reports_it() {
      assert_eq!(pipe.metal_info.static_threadgroup_memory_length, 1040);
  }
  
@@ -290,7 +335,7 @@ index ea2bb74219e0ff0a0f7062df61beef59a8b3c0d9..e5455d1cb677a35e9e023b1d2b971117
  #[test]
  fn a_full_static_arena_can_hold_the_exchange_too() {
      let Some(full) = arena_kernel(4096) else {
-@@ -1517,15 +1516,19 @@ fn a_full_static_arena_can_hold_the_exchange_too() {
+@@ -1517,15 +1520,19 @@ fn a_full_static_arena_can_hold_the_exchange_too() {
              assert_eq!(word, (next ^ 1) * 3);
          }
      }
@@ -318,7 +363,7 @@ index ea2bb74219e0ff0a0f7062df61beef59a8b3c0d9..e5455d1cb677a35e9e023b1d2b971117
  }
  
  /// A kernel that reads a `[[threadgroup(0)]]` region declares the threadgroup arena, a `u32` array
-@@ -2094,7 +2097,7 @@ fn the_emulated_simdgroups_variant_compiles_without_a_subgroup_requirement() {
+@@ -2094,7 +2101,7 @@ fn the_emulated_simdgroups_variant_compiles_without_a_subgroup_requirement() {
  
  /// The emulated tier's own limits stay refusals in the emulated-simdgroups variant. A matrix
  /// multiply-add in a divergent block compiles in both. The emulated variant borrows a full
@@ -327,7 +372,7 @@ index ea2bb74219e0ff0a0f7062df61beef59a8b3c0d9..e5455d1cb677a35e9e023b1d2b971117
  #[test]
  fn the_emulated_variant_handles_a_full_arena_for_partial_simdgroups() {
      let dev = direct();
-@@ -2145,7 +2148,7 @@ fn the_emulated_variant_handles_a_full_arena_for_partial_simdgroups() {
+@@ -2145,7 +2152,7 @@ fn the_emulated_variant_handles_a_full_arena_for_partial_simdgroups() {
          .iter()
          .any(|f| matches!(f, RuntimeFact::SimdgroupEmulation { .. })));
  
@@ -336,7 +381,7 @@ index ea2bb74219e0ff0a0f7062df61beef59a8b3c0d9..e5455d1cb677a35e9e023b1d2b971117
      let Some(bc) = arena_kernel(31 * 256) else {
          return;
      };
-@@ -2157,7 +2160,7 @@ fn the_emulated_variant_handles_a_full_arena_for_partial_simdgroups() {
+@@ -2157,7 +2164,7 @@ fn the_emulated_variant_handles_a_full_arena_for_partial_simdgroups() {
              &Budget::standard(),
          )
          .expect("variant pipeline");
@@ -346,13 +391,41 @@ index ea2bb74219e0ff0a0f7062df61beef59a8b3c0d9..e5455d1cb677a35e9e023b1d2b971117
  
  #[test]
 diff --git a/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs b/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs
-index c353db3d82cc6b6736ccf8f36d7d1bdac92ea719..cf9a604c496794bfe74ad4d509670f96d46f762e 100644
+index c353db3d82cc6b6736ccf8f36d7d1bdac92ea719..4b2759ab69fbbc994530ab108b6c302f10da1efb 100644
 --- a/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs
 +++ b/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs
-@@ -434,6 +434,43 @@ fn on_tier(
+@@ -434,6 +434,71 @@ fn on_tier(
      (plan, m, words)
  }
  
++#[test]
++fn wave64_keeps_only_fully_active_fixed_xor_shuffles_beside_shared_words() {
++    let fixed = super::engine_simd_emulated::arena_source(8192);
++    let Some(bc) = assemble_text("fixed-xor", &fixed) else {
++        return;
++    };
++    let wide = wave64();
++    on_tier(&bc, "barrier_k", &wide, Tier::Cluster32);
++
++    let call = "  %6 = tail call i32 @air.simd_shuffle_xor.u.i32(i32 %m, i16 1)";
++    let varying = fixed.replace(
++        call,
++        "  %mask = trunc i32 %2 to i16
++  %6 = tail call i32 @air.simd_shuffle_xor.u.i32(i32 %m, i16 %mask)",
++    );
++    // A branch containing only the shuffle can be speculated. Feed it the guarded load.
++    let partial = fixed
++        .replace(
++            "  br label %23\n",
++            "  %swap = call i32 @air.simd_shuffle_xor.u.i32(i32 %22, i16 1)\n  br label %23\n",
++        )
++        .replace("[ %22, %19 ]", "[ %swap, %19 ]");
++    for (name, src) in [("varying-xor", varying), ("partial-xor", partial)] {
++        let bc = assemble_text(name, &src).expect("assembled the fixed version");
++        on_tier(&bc, "barrier_k", &wide, Tier::Emulated);
++    }
++}
++
 +#[test]
 +fn only_indexed_cluster_shuffles_need_workgroup_exchange_beside_shared_words() {
 +    let text = metal2vulkan_devtools::FULL_ARENA;
