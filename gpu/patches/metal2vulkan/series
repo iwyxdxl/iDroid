@@ -81,3 +81,4 @@ The-input-attachment-reads-row-covers-every-Qualcomm.patch
 Refresh-shader-API-and-runtime-records-for-the-rebas.patch
 Count-an-asynchronous-copy-s-loops-in-32-bits.patch
 Order-first-heap-image-moves-after-earlier-reads.patch
+Skip-heap-marks-for-reads-that-cannot-move-an-image.patch
