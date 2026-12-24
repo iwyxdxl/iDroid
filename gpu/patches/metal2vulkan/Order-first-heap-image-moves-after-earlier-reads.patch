@@ -1,0 +1,862 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iwyxdxl <iwyxdxl@gmail.com>
+Date: Sun, 20 Dec 2026 04:20:14 +0800
+Subject: [PATCH] Order first heap image moves after earlier reads
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Use the runtime’s existing per-placement use numbers. If a first move
+would precede a link used in the current render pass, reserve a primary,
+interrupt the pass and resume after the check. Carry attachment copies
+back exactly once and propagate failed command buffer ends to commit.
+
+Cover late placements, unused aliases, repeated writes, returned pixels,
+and begin and end failures.
+
+Upstream-Status: Pending
+Signed-off-by: iwyxdxl <iwyxdxl@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/alias.rs      |   4 +-
+ crates/metal2vulkan-runtime/src/command.rs    |  88 +++--
+ crates/metal2vulkan-runtime/src/device.rs     |   4 +
+ crates/metal2vulkan-runtime/src/over.rs       |  30 ++
+ .../src/render_encoder.rs                     |  79 ++++-
+ .../src/render_encoder/pass_cut.rs            |  13 +-
+ .../metal2vulkan-runtime/src/tests/alias.rs   | 307 ++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ .../src/tests/pass_barriers.rs                |   6 +-
+ 9 files changed, 499 insertions(+), 33 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
+index 5c7e02995e44f4d926f9954e6b0b1184e2ab0576..d097fc2d3f18886306b05c9ffde3a9eae683e291 100644
+--- a/crates/metal2vulkan-runtime/src/alias.rs
++++ b/crates/metal2vulkan-runtime/src/alias.rs
+@@ -52,8 +52,8 @@
+ //! command buffer of a texture unmoved as it is encoded, a read among them, is such a check too,
+ //! which finds a move owed where the texture is still unmoved as the segment is staged. A segment
+ //! that used one of the placement's links before the use ends first, so the move never goes ahead
+-//! of that use; inside a rendering nothing ends, and the check goes at the head of the segment
+-//! the pass is in. Each heap placement keeps the number of the last commands that used it
++//! of that use. A check inside a rendering can end a segment too: the rendering resumes in
++//! the new segment after the move. Each heap placement keeps the number of the last commands that used it
+ //! ([`Placement::used_by`]), linked or not, so a use made before the link is found too. Commands
+ //! keep them only while a placement of the device takes part (`crate::hazard::HeapIds::look`), so a
+ //! program none of whose heap resources meet pays one test a command. A segment with a command from
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 8a7d077b1ea9b1ac3cb4bb2641a74f00dc54cac2..8087d36e4d38bc8563b594e917bd0df4fb1b0feb 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -360,8 +360,8 @@ pub(crate) struct Building {
+     /// ([`CommandBuffer::writes_unbound`]).
+     writes_unbound: bool,
+     gpu: Box<Gpu>,
+-    /// A failed secondary cannot be executed. endEncoding has no error return, so fail commit.
+-    secondary_error: Option<vk::Result>,
++    /// A failed primary or secondary cannot be submitted, even if the caller kept encoding.
++    end_error: Option<vk::Result>,
+     /// Whether the first command buffer began: the pair was taken, and where one was, the start
+     /// timestamp recorded.
+     started: bool,
+@@ -942,7 +942,7 @@ impl CommandBuffer {
+                         reads_unbound: false,
+                         writes_unbound: false,
+                         gpu,
+-                        secondary_error: None,
++                        end_error: None,
+                         started: false,
+                         stamps: None,
+                         owed: None,
+@@ -2000,7 +2000,7 @@ impl Building {
+     /// layout in its last segment's end barrier, a command buffer begun for them where the
+     /// segment has none, and the segment signals their semaphores.
+     fn finish(&mut self) -> Result<(), Error> {
+-        if let Some(result) = self.secondary_error {
++        if let Some(result) = self.end_error {
+             return Err(Error::Vulkan {
+                 call: "vkEndCommandBuffer",
+                 result,
+@@ -2034,10 +2034,8 @@ impl Building {
+         self.gpu.trace.as_deref_mut()
+     }
+ 
+-    /// Begins the last segment's command buffer. The command buffer's first takes its pair of
+-    /// timestamp queries from the device's pools and begins with the start timestamp, or, where
+-    /// it gets none, counts it untimed.
+-    fn begin(&mut self) -> Result<vk::CommandBuffer, Error> {
++    /// Reserve the next primary before interrupting a pass, so a failed begin leaves it intact.
++    pub(crate) fn next_primary(&mut self) -> Result<vk::CommandBuffer, Error> {
+         let core = self.device.core();
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         {
+@@ -2059,7 +2057,15 @@ impl Building {
+             None => core.recorders.take(core)?,
+         };
+         let recorder = self.gpu.recorder.insert(recorder);
+-        let command = recorder.next(core)?;
++        recorder.next(core)
++    }
++
++    /// Begins the last segment's command buffer. The command buffer's first takes its pair of
++    /// timestamp queries from the device's pools and begins with the start timestamp, or, where
++    /// it gets none, counts it untimed.
++    fn begin(&mut self) -> Result<vk::CommandBuffer, Error> {
++        let command = self.next_primary()?;
++        let core = self.device.core();
+         if !self.started {
+             self.started = true;
+             self.gpu.trace = crate::pass_trace::Trace::sample(&core.device);
+@@ -2069,13 +2075,17 @@ impl Building {
+                 None => self.tally.count(Metric::UntimedCommandBuffers),
+             }
+         }
++        self.set_primary(command);
++        Ok(command)
++    }
++
++    fn set_primary(&mut self, command: vk::CommandBuffer) {
+         self.last().command = Some(command);
+         // The barrier that ended the command buffer before it ordered every earlier command.
+         self.unordered.clear();
+         self.forget_bindings();
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.loop_log.push(LoopEvent::Begin);
+-        Ok(command)
+     }
+ 
+     /// Start a compatible secondary for a render pass with optional stores. Allocation
+@@ -2106,7 +2116,7 @@ impl Building {
+         let ready = match record::end_secondary(self.device.core(), secondary) {
+             Ok(()) => true,
+             Err(result) => {
+-                self.secondary_error.get_or_insert(result);
++                self.end_error.get_or_insert(result);
+                 false
+             }
+         };
+@@ -2166,7 +2176,15 @@ impl Building {
+                 self.host_written = false;
+                 let ended = record::end(&core.device, command, host, moves, end, &core.counters);
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+-                core.segment_ends.fetch_add(1, Ordering::SeqCst);
++                {
++                    core.segment_ends.fetch_add(1, Ordering::SeqCst);
++                    if ended.is_ok() && core.fail_end.swap(false, Ordering::SeqCst) {
++                        return Err(Error::Vulkan {
++                            call: "vkEndCommandBuffer",
++                            result: vk::Result::ERROR_OUT_OF_HOST_MEMORY,
++                        });
++                    }
++                }
+                 ended
+             }
+             None => Ok(()),
+@@ -2183,13 +2201,37 @@ impl Building {
+     /// ([`list_handed`](Self::list_handed)).
+     fn split(&mut self) -> Result<(), Error> {
+         self.close(&[], None)?;
++        self.advance_segment();
++        Ok(())
++    }
++
++    fn advance_segment(&mut self) {
+         self.shadow_levels = None;
+         self.shadow_invalidate_all();
+         (self.segment, self.number) = (0, 0);
+         self.texture_written = false;
+         self.segment_look = self.number_look;
+         self.gpu.segments.push(Segment::default());
+-        Ok(())
++    }
++
++    pub(crate) fn split_render_segment(
++        &mut self,
++        pass: &crate::pass::Pass,
++        next: vk::CommandBuffer,
++    ) -> Result<(), Error> {
++        let host_written = self.host_written;
++        let overs = self.last().overs.resume_pass(pass);
++        let ended = self.close(&[], None);
++        if let Err(Error::Vulkan { result, .. }) = ended {
++            self.end_error.get_or_insert(result);
++        }
++        self.advance_segment();
++        self.last().overs = overs;
++        self.last().continues = true;
++        self.host_written = host_written;
++        self.opens_look();
++        self.set_primary(next);
++        ended
+     }
+ 
+     /// Lists what each segment hands over of memory another API shares ([`Segment::handed`])
+@@ -2500,7 +2542,7 @@ impl Building {
+     /// a check would go ahead of a use of one of the placement's links in it, and the moves owed
+     /// in place, which the caller records before the command ([`record_moves`](Self::record_moves),
+     /// or inside a rendering between its end and its new beginning). Inside a rendering
+-    /// (`rendering`) nothing ends: the check goes at the head of the segment the pass is in.
++    /// (`rendering`) the encoder handles the split before this call.
+     pub(crate) fn aliases(
+         &mut self,
+         uses: &[(&Arc<Placement>, Use)],
+@@ -2513,13 +2555,7 @@ impl Building {
+             self.opens_look();
+             self.split()?;
+         }
+-        self.number();
+-        let kept = self.looked(self.segment_look).then_some(self.segment);
+-        let marks = self.marks.get_or_insert_with(Box::default);
+-        if !rendering
+-            && (self.gpu.segments.last()).is_some_and(|segment| segment.command.is_some())
+-            && marks.splits(uses, kept)
+-        {
++        if !rendering && self.alias_split_needed(uses) {
+             self.split()?;
+             self.last().continues = true;
+             self.opens_look();
+@@ -2527,6 +2563,16 @@ impl Building {
+         Ok(self.alias_marks(uses))
+     }
+ 
++    pub(crate) fn alias_split_needed(&mut self, uses: &[(&Arc<Placement>, Use)]) -> bool {
++        self.number();
++        let kept = self.looked(self.segment_look).then_some(self.segment);
++        self.last().command.is_some()
++            && self
++                .marks
++                .get_or_insert_with(Box::default)
++                .splits(uses, kept)
++    }
++
+     /// The marks and the checks of a command's uses of heap placements with links, `uses`, in the
+     /// segment being recorded, and the moves owed in place ([`aliases`](Self::aliases), which ends
+     /// a segment first where one must end).
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 6f85e337e59ff7aad3759ab831b31657edf546eb..ca0538c71572ff9415e3cf4154d90ea9829ccf1f 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -455,6 +455,8 @@ pub(crate) struct Core {
+     /// For the device tests: how many more ends of one (`record::end_secondary`) do.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fail_secondary_ends: std::sync::atomic::AtomicU32,
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fail_end: std::sync::atomic::AtomicBool,
+     /// For the device tests: the segments' command buffers whose commands ended
+     /// (`command::Building::close`).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1591,6 +1593,8 @@ impl Device {
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             fail_secondary_ends: std::sync::atomic::AtomicU32::new(0),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            fail_end: std::sync::atomic::AtomicBool::new(false),
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             segment_ends: std::sync::atomic::AtomicU64::new(0),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             fail_wakes: std::sync::atomic::AtomicU32::new(0),
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index ca4a731d565a1de23e73f6c2d23a2bbbec5b64af..bfdcf16d1da6b7c1c82b11daac7d7106b2e9f3a4 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -544,6 +544,36 @@ impl Overs {
+         self.ahead > 0
+     }
+ 
++    /// A continued pass keeps its images in attachment layout. Leave the leading copy
++    /// on the original segment, but defer the copy back until the pass restores home layout.
++    pub(crate) fn resume_pass(&mut self, pass: &crate::pass::Pass) -> Overs {
++        let mut next = Overs::default();
++        for used in &mut self.used {
++            let holds = |texture: &crate::texture::Texture| {
++                texture.id() == used.texture
++                    || texture
++                        .object()
++                        .plane_texture()
++                        .is_some_and(|p| p.id() == used.texture)
++            };
++            if pass.targets().any(|t| holds(&t.texture))
++                || (pass.resolving && pass.resolves().any(|r| holds(&r.texture)))
++            {
++                next.under.insert(used.copy.memory.block);
++                next.used.push(Used {
++                    leans: false,
++                    ..*used
++                });
++                if used.buffer_stale {
++                    used.buffer_stale = false;
++                    self.ahead -= 1;
++                    next.ahead += 1;
++                }
++            }
++        }
++        next
++    }
++
+     /// At the segment's end: every image a command wrote goes back to its buffer (the copies,
+     /// which the caller records), and the textures kept are those that lean on the leading copy.
+     pub(crate) fn end(&mut self) -> Vec<OverCopy> {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 6657cb25637d14dda163e8cd367168a96d6ba46e..59db55d5c6338f287ce5d6ce4182b6dcf37d75ab 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1564,6 +1564,7 @@ pub struct RenderCommandEncoder {
+     begun: bool,
+     /// The pass's first barrier is still to come ([`flush_away`](Self::flush_away)).
+     away_deferred: bool,
++    fresh_pass: bool,
+     /// A copy back the encoder's work took left the pass's attachments and resolve textures
+     /// behind their next write, which marks them written again
+     /// ([`written_again`](Self::written_again)).
+@@ -1689,6 +1690,7 @@ impl CommandBuffer {
+             command,
+             visibility,
+             away_deferred,
++            fresh_pass,
+         } = match begun {
+             Ok(opened) => opened,
+             Err(error) => {
+@@ -1770,6 +1772,7 @@ impl CommandBuffer {
+             pass_drew: false,
+             begun: false,
+             away_deferred,
++            fresh_pass,
+             took_back: false,
+             owed: false,
+             moved: Vec::new(),
+@@ -1882,6 +1885,7 @@ struct Opened {
+     command: vk::CommandBuffer,
+     visibility: Option<Lent<Buffer>>,
+     away_deferred: bool,
++    fresh_pass: bool,
+ }
+ 
+ /// Where the pass of an encoder comes from ([`CommandBuffer::encoder`]).
+@@ -2049,6 +2053,7 @@ fn begin(
+         building.keep_render_pass(objects.held());
+     }
+     building.split_after_compute_write()?;
++    let fresh_pass = building.opens_command_buffer() && visibility.is_none();
+     // Heap textures it renders into that an alias's write left stale move from undefined first
+     // (`crate::alias`).
+     building.opens_look();
+@@ -2168,6 +2173,7 @@ fn begin(
+             command,
+             visibility,
+             away_deferred: false,
++            fresh_pass,
+         });
+     }
+     if !planes_in && !wider_clear && !pass.stands_in {
+@@ -2183,6 +2189,7 @@ fn begin(
+             command,
+             visibility,
+             away_deferred: true,
++            fresh_pass,
+         });
+     }
+     let mut away = InlineBarriers::new();
+@@ -2300,19 +2307,35 @@ fn begin(
+         command,
+         visibility,
+         away_deferred: false,
++        fresh_pass,
+     })
+ }
+ 
++// A late alias can invalidate placement history. Only inspect attachments when
++// that history would split the pass before a fresh segment's first draw.
++fn heap_attachment(pass: &Pass) -> bool {
++    pass.targets()
++        .any(|t| TextureObject::object(&t.texture).placement().is_some())
++        || pass
++            .resolves()
++            .any(|r| TextureObject::object(&r.texture).placement().is_some())
++}
++
+ /// A read of each texture of the heap in block `heap` not yet moved from the undefined layout it is
+ /// made in ([`RenderCommandEncoder::use_heap`]).
+-fn read_unmoved(building: &mut Building, heap: BlockId) -> Result<(), Error> {
++fn read_unmoved(encoder: &mut RenderCommandEncoder, heap: BlockId) -> Result<(), Error> {
++    let building = encoder.building();
+     let unmoved = alias::unmoved(building.device.core(), heap);
+     let uses: Vec<_> = (unmoved.iter())
+         .map(|place| (place, alias::Use::Heap))
+         .collect();
+     if !uses.is_empty() {
+-        // A read moves nothing in place, so the rendering goes on.
+-        building.aliases(&uses, true)?;
++        if building.alias_split_needed(&uses)
++            && (encoder.pass_drew || !encoder.fresh_pass || heap_attachment(&encoder.pass))
++        {
++            encoder.split_alias_pass()?;
++        }
++        encoder.building().aliases(&uses, true)?;
+     }
+     Ok(())
+ }
+@@ -5214,7 +5237,7 @@ impl RenderCommandEncoder {
+         let building = self.building();
+         let block = building.device.block(heap)?;
+         building.declare_heap(&block);
+-        read_unmoved(building, heap)?;
++        read_unmoved(self, heap)?;
+         if !self.declared.heaps.contains(&heap) {
+             self.declared.heaps.push(heap);
+             // An attachment in the heap that the pass holds out of its home layout.
+@@ -8187,6 +8210,13 @@ impl RenderCommandEncoder {
+         if uses.is_empty() {
+             return Ok(());
+         }
++        if building.alias_split_needed(&uses)
++            && (self.pass_drew || !self.fresh_pass || heap_attachment(&self.pass))
++        {
++            drop(uses);
++            self.split_alias_pass()?;
++            return self.draw_aliases(reads, commands);
++        }
+         let mut moves = building.aliases(&uses, true)?;
+         // A buffer's write over a texture's, in the pass: the barrier between them, which reaches
+         // every command, interrupts it as a move does (`alias::takes_over`).
+@@ -8583,11 +8613,32 @@ impl RenderCommandEncoder {
+             unsafe { self.pass.begin(device, primary, false) };
+         }
+         // A resume records inline. Executing the secondary left the primary's state undefined.
++        self.reset_draw_state();
++    }
++
++    fn reset_draw_state(&mut self) {
+         self.inputs_bound = false;
+         self.dirty = ALL;
+         self.push_filled = false;
+     }
+ 
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn command_for_test(&self) -> vk::CommandBuffer {
++        self.command
++    }
++
++    #[cold]
++    fn split_alias_pass(&mut self) -> Result<(), Error> {
++        let next = self.building().next_primary()?;
++        self.shadows_written();
++        let result = self.interrupt_inner(false, Some(next), |_, _, _| Ok(()));
++        if self.command == next {
++            self.reset_draw_state();
++            self.took_back = true;
++        }
++        result
++    }
++
+     /// Ends the pass's rendering, has `record` record into the command buffer, and begins the
+     /// rendering again, loading what it stored; the rendering's draws since it began are
+     /// unwritten again. Counted in
+@@ -8608,10 +8659,23 @@ impl RenderCommandEncoder {
+         &mut self,
+         loaded: bool,
+         record: impl FnOnce(&mut Building, &Core, &mut Pass) -> Result<(), Error>,
++    ) -> Result<(), Error> {
++        self.interrupt_inner(loaded, None, record)
++    }
++
++    fn interrupt_inner(
++        &mut self,
++        loaded: bool,
++        next: Option<vk::CommandBuffer>,
++        record: impl FnOnce(&mut Building, &Core, &mut Pass) -> Result<(), Error>,
+     ) -> Result<(), Error> {
+         if !self.begun && !loaded {
+             let building = (self.building.as_deref_mut())
+                 .expect("an encoder holds its command buffer's recording until it ends");
++            if let Some(next) = next {
++                self.command = next;
++                return building.split_render_segment(&self.pass, next);
++            }
+             return record(building, &self.core, &mut self.pass);
+         }
+         // Without the loop, the begin again names the twin that loads every attachment, made
+@@ -8653,7 +8717,12 @@ impl RenderCommandEncoder {
+             building.count(Metric::RenderingsBeforeFirstDraw);
+         }
+         rendered(building, &self.pass, self.wrote);
+-        let recorded = record(building, core, &mut self.pass);
++        let recorded = if let Some(next) = next {
++            self.command = next;
++            building.split_render_segment(&self.pass, next)
++        } else {
++            record(building, core, &mut self.pass)
++        };
+         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
+         // texture until it retires; each attachment stays in the layout the pass renders it in,
+         // and what `record` recorded orders itself after the rendering and before the next by
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs b/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs
+index 198e039429f8eadce92b8ec8b1de8b19d86e14b9..03c9b41e160f85fb8a236853865314af66ae3ca8 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs
+@@ -136,14 +136,19 @@ impl RenderCommandEncoder {
+     /// Err: [`Error::Vulkan`] where a heap's textures need a segment the command buffer cannot
+     /// begin.
+     fn carry(&mut self, from: &mut RenderCommandEncoder) -> Result<(), Error> {
+-        let (Some(building), Some(before)) =
+-            (self.building.as_deref_mut(), from.building.as_deref_mut())
+-        else {
++        let Some(before) = from.building.as_deref_mut() else {
+             return Ok(());
+         };
++        if self.building.is_none() {
++            return Ok(());
++        }
+         for &heap in &from.declared.heaps {
+-            read_unmoved(building, heap)?;
++            read_unmoved(self, heap)?;
+         }
++        let building = self
++            .building
++            .as_deref_mut()
++            .expect("the encoder is recording");
+         self.declared = carried(&from.declared, building, before);
+         let mut bytes = false;
+         for (table, held) in self.tables.iter_mut().zip(from.tables.iter()) {
+diff --git a/crates/metal2vulkan-runtime/src/tests/alias.rs b/crates/metal2vulkan-runtime/src/tests/alias.rs
+index cccb6cf2cabbe1aff165304602cb3bf941769c8e..6fc3fe30d3ea5d5bd59f8834b9594b27904134df 100644
+--- a/crates/metal2vulkan-runtime/src/tests/alias.rs
++++ b/crates/metal2vulkan-runtime/src/tests/alias.rs
+@@ -1939,4 +1939,311 @@ mod on_device {
+             }
+         });
+     }
++
++    // An alias can be created after the read is recorded, or first named inside a render pass.
++    // Only P has defined contents. Check its pixels and where Q's first move is staged.
++    #[test]
++    fn every_device_orders_the_first_heap_move_after_earlier_reads() {
++        let Some(libraries) = libraries() else { return };
++        let Some(draws) = library(&fixtures_dir().join("examples/heap_draws.ll")) else {
++            return;
++        };
++        each_device(Label::AliasLate, |name, _, device| {
++            let kernels = kernels(name, &device, &libraries);
++            let modes = [
++                "late_first_draw",
++                "late_first_heap",
++                "late_draw",
++                "late_heap",
++                "draw",
++                "use_heap",
++                "late",
++                "late_write",
++                "unused",
++                "second_draw",
++                "second_heap",
++                "copied_heap",
++                "retry_heap",
++                "end_heap",
++                "copy_redraw",
++                "copy_only",
++            ];
++            let green_index = FIRST + 5 * modes.len() as u32;
++            let _grant = device
++                .grant_indices(IndexClass::Texture, FIRST, green_index - FIRST + 1)
++                .unwrap();
++            let function = |name| {
++                StageSource::Function(FunctionDescriptor::new(
++                    draws.function(name).expect("the function"),
++                ))
++            };
++            let mut d = RenderPipelineDescriptor::new(function("cover_vertex"));
++            d.fragment = Some(function("read_fragment"));
++            d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
++            let drawn = state(name, &device, &d);
++            use crate::tests::draw::on_device as draw;
++            let target = draw::target(
++                &device,
++                PixelFormat::RGBA8Unorm,
++                TextureUsage::RENDER_TARGET,
++            );
++            let mut green_desc = TextureDescriptor::new(
++                TextureType::Type2D,
++                PixelFormat::RGBA8Unorm,
++                draw::SIDE,
++                draw::SIDE,
++            );
++            green_desc.usage = TextureUsage::SHADER_READ;
++            green_desc.storage_mode = StorageMode::Shared;
++            let green = device.new_texture(&green_desc, Some(green_index)).unwrap();
++            let region = Region {
++                origin: [0; 3],
++                size: [draw::SIDE, draw::SIDE, 1],
++            };
++            let pixels = [0u8, 255, 0, 255].repeat((draw::SIDE * draw::SIDE) as usize);
++            green
++                .replace_region(
++                    region,
++                    0,
++                    0,
++                    crate::HostBytes::from(&pixels[..]),
++                    4 * u64::from(draw::SIDE),
++                    0,
++                )
++                .unwrap();
++            let queue = device.new_command_queue(4).expect("a queue");
++            let mut orders = Vec::new();
++            for (i, mode) in modes.into_iter().enumerate() {
++                let index = FIRST + 5 * i as u32;
++                let (block, heap) = heap(name, &device);
++                let spec = (0, PixelFormat::RGBA16Float, 64, 64);
++                let p = place(name, &device, heap, spec, index);
++                let mut buffers = Buffers::new(name, &device, 2);
++                let visibility = matches!(mode, "copy_only" | "copy_redraw");
++                let mid_pass = visibility
++                    || matches!(
++                        mode,
++                        "second_draw" | "second_heap" | "copied_heap" | "retry_heap" | "end_heap"
++                    );
++                let render_only = mode == "unused" || mid_pass;
++                let data = if render_only {
++                    [1., 0., 0., 1.].repeat(64 * 64)
++                } else {
++                    input(&p)
++                };
++                let src = buffers.of(name, &device, &data);
++                let dst = buffers.of(name, &device, &vec![0.; data.len()]);
++                // A pitch well beyond the linear image's row forces the copied fallback.
++                let row = u64::from(draw::SIDE) * 4;
++                let copied = (visibility || mode == "copied_heap").then(|| {
++                    let format = PixelFormat::RGBA8Unorm;
++                    let align = device.minimum_linear_texture_alignment(format).unwrap();
++                    let pitch = 4096u64.next_multiple_of(align);
++                    let mut desc =
++                        TextureDescriptor::new(TextureType::Type2D, format, draw::SIDE, draw::SIDE);
++                    desc.usage = TextureUsage::RENDER_TARGET;
++                    let image = dst.new_texture(&desc, Some(index + 4), 0, pitch).unwrap();
++                    assert!(
++                        image.copied_shared(),
++                        "{name}: expected a copied Shared target"
++                    );
++                    (image, pitch as usize)
++                });
++                let init = queue.command_buffer().unwrap();
++                write(name, &init, &kernels, &p, &src);
++                run(name, &init);
++                let make = || place(name, &device, heap, spec, index + 2);
++                let copies = device.counters().metrics().over_copies;
++                let before = moves(&device);
++                let made = (!mode.starts_with("late")).then(make);
++                let cb = queue.command_buffer().unwrap();
++                // These passes open an empty segment. No command could have read P yet.
++                let first = mode.starts_with("late_first_");
++                if !render_only && !first {
++                    read(name, &cb, &kernels, &p, &dst);
++                }
++                let q;
++                match mode {
++                    "late" | "late_write" => {
++                        q = make();
++                        if mode == "late" {
++                            read(name, &cb, &kernels, &q, &src);
++                        } else {
++                            write(name, &cb, &kernels, &q, &src);
++                        }
++                    }
++                    _ => {
++                        let color = copied.as_ref().map_or(&target, |(image, _)| image);
++                        let mut descriptor = pass(color, None);
++                        if visibility {
++                            descriptor.visibility_result_buffer = Some(dst.clone());
++                        }
++                        let mut e = cb.render_command_encoder(&descriptor).unwrap();
++                        // A pass-entry check cannot see an alias placed inside the encoder.
++                        q = made.unwrap_or_else(make);
++                        e.set_render_pipeline_state(&drawn).unwrap();
++                        e.set_cull_mode(CullMode::None);
++                        if render_only {
++                            e.set_fragment_texture(Some(&p.texture), 0).unwrap();
++                            e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                                .unwrap();
++                            e.set_scissor_rect(crate::ScissorRect {
++                                x: u64::from(draw::SIDE / 2),
++                                y: 0,
++                                width: u64::from(draw::SIDE / 2),
++                                height: u64::from(draw::SIDE),
++                            });
++                        }
++                        if visibility {
++                            // Writing the query into the buffer's tail takes the image back first.
++                            e.set_visibility_result_mode(
++                                crate::VisibilityResultMode::Boolean,
++                                dst.length() - 8,
++                            )
++                            .unwrap();
++                        }
++                        if mode == "end_heap" {
++                            use std::sync::atomic::Ordering::SeqCst;
++                            // Finish any deferred secondary so we compare the two primaries.
++                            e.interrupt_for_test().unwrap();
++                            let old = e.command_for_test();
++                            let core = device.core();
++                            let ends = core.segment_ends.load(SeqCst);
++                            let check_end = |attempt: Result<(), Error>| {
++                                assert!(
++                                    matches!(
++                                        attempt,
++                                        Err(Error::Vulkan {
++                                            call: "vkEndCommandBuffer",
++                                            result: ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY,
++                                        })
++                                    ),
++                                    "{name}: {attempt:?}"
++                                );
++                                assert_eq!(core.segment_ends.load(SeqCst), ends + 1);
++                            };
++                            core.fail_end.store(true, SeqCst);
++                            check_end(e.use_heap(block.id));
++                            assert_ne!(e.command_for_test(), old);
++                            e.set_fragment_texture(Some(&green), 0).unwrap();
++                            e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                                .unwrap();
++                            drop(e);
++                            check_end(cb.commit());
++                            check_end(cb.commit());
++                            println!("failed-end replacement and commit retry checked");
++                            drop((init, cb, p, q, src, dst, buffers));
++                            device.release_block(block).unwrap();
++                            continue;
++                        }
++                        if visibility
++                            || matches!(
++                                mode,
++                                "use_heap"
++                                    | "late_heap"
++                                    | "late_first_heap"
++                                    | "second_heap"
++                                    | "copied_heap"
++                                    | "retry_heap"
++                            )
++                        {
++                            if mode == "retry_heap" {
++                                use std::sync::atomic::Ordering::SeqCst;
++                                let core = device.core();
++                                let ends = core.segment_ends.load(SeqCst);
++                                core.fail_begins.store(1, SeqCst);
++                                let failed = e.use_heap(block.id);
++                                assert!(
++                                    matches!(
++                                        failed,
++                                        Err(Error::Vulkan {
++                                            call: "vkBeginCommandBuffer",
++                                            result: ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY,
++                                        })
++                                    ),
++                                    "{name}: {failed:?}"
++                                );
++                                assert_eq!(
++                                    core.segment_ends.load(SeqCst),
++                                    ends,
++                                    "{name}: old primary ended"
++                                );
++                            }
++                            // The declaration alone must order Q. Never bind it for this draw.
++                            e.use_heap(block.id).unwrap();
++                            e.set_fragment_texture(Some(&green), 0).unwrap();
++                        } else if mode != "unused" {
++                            e.set_fragment_texture(Some(&q.texture), 0).unwrap();
++                        }
++                        if mode != "copy_only" {
++                            e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                                .unwrap();
++                        }
++                        if mode == "second_draw" {
++                            e.set_fragment_texture(Some(&green), 0).unwrap();
++                            e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                                .unwrap();
++                        }
++                        e.end_encoding();
++                        if mode == "unused" {
++                            cb.render_command_encoder(&pass(&target, None))
++                                .unwrap()
++                                .end_encoding();
++                        }
++                    }
++                }
++                let checks = cb.alias_checks_for_test();
++                run(name, &cb);
++                let moved = moves(&device) - before;
++                let saved = render_only || first || floats(&dst) == data;
++                println!("first-layout {mode} {checks:?} moves={moved} saved={saved}");
++                orders.push((mode, checks, moved, saved));
++                if visibility {
++                    let count = device.counters().metrics().over_copies - copies;
++                    println!("attachment copies {mode} {count}");
++                    assert_eq!(
++                        count,
++                        if mode == "copy_only" { 1 } else { 2 },
++                        "{name}: {mode}"
++                    );
++                }
++                if mid_pass {
++                    let bytes = if let Some((_, pitch)) = copied {
++                        // Read the backing bytes directly, without a texture readback.
++                        crate::tests::surface::on_device::bytes_of(&dst)
++                            .chunks(pitch)
++                            .take(draw::SIDE as usize)
++                            .flat_map(|line| line[..row as usize].iter().copied())
++                            .collect()
++                    } else {
++                        draw::read(&target, 4)
++                    };
++                    for (i, pixel) in bytes.chunks_exact(4).enumerate() {
++                        let left = i % (draw::SIDE as usize) < (draw::SIDE / 2) as usize;
++                        let expected = if left || mode == "copy_only" {
++                            [255, 0, 0, 255]
++                        } else {
++                            [0, 255, 0, 255]
++                        };
++                        assert_eq!(pixel, expected, "{name}: {mode} pixel {i}");
++                    }
++                }
++                drop((init, cb, p, q, src, dst, buffers));
++                device.release_block(block).unwrap();
++            }
++            for (mode, checks, moved, saved) in orders {
++                if mode == "unused" {
++                    assert_eq!(checks, [0], "{name}: {mode}");
++                    assert_eq!(moved, 0, "{name}: {mode}");
++                } else if mode.starts_with("late_first_") {
++                    assert_eq!(checks, [1], "{name}: {mode}");
++                    assert_eq!(moved, 1, "{name}: {mode}");
++                } else {
++                    assert_eq!(checks, [0, 1], "{name}: {mode}");
++                    assert_eq!(moved, 1, "{name}: {mode}");
++                }
++                assert!(saved, "{name}: {mode} changed the earlier read");
++            }
++        });
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 8108968095a21aecf63a74e19ebff3107021399c..8e171c5006896641a00236e2097ad9827f262b6d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -122,6 +122,7 @@ labels! {
+     AliasHostWrite = "alias_host_write",
+     AliasInPlace = "alias_in_place",
+     AliasIndirect = "alias_indirect",
++    AliasLate = "alias_late",
+     AliasOrder = "alias_order",
+     AliasPlacedLater = "alias_placed_later",
+     AliasBetweenLooks = "alias_between_looks",
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
+index 7c767d869168eb10d09da6c4f42e515ff9245d61..30c8a4b72591ff3821c9ae825b0039befb243d1a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
+@@ -155,7 +155,11 @@ const WRITES: &[(&str, &str, Ordered)] = &[
+ /// notes the rendering's writes with, for the next barrier: its attachments' and resolves' images,
+ /// and memory where a draw wrote some.
+ const ENDS: &[(&str, &str, &[&str])] = &[
+-    ("render_encoder.rs", "interrupt", &["rendered(building,"]),
++    (
++        "render_encoder.rs",
++        "interrupt_inner",
++        &["rendered(building,"],
++    ),
+     (
+         "render_encoder.rs",
+         "end",
