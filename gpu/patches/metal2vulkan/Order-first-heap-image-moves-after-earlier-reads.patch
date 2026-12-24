@@ -21,12 +21,12 @@ Signed-off-by: iwyxdxl <iwyxdxl@gmail.com>
  crates/metal2vulkan-runtime/src/command.rs    |  88 +++--
  crates/metal2vulkan-runtime/src/device.rs     |   4 +
  crates/metal2vulkan-runtime/src/over.rs       |  30 ++
- .../src/render_encoder.rs                     |  79 ++++-
+ .../src/render_encoder.rs                     | 177 +++++++---
  .../src/render_encoder/pass_cut.rs            |  13 +-
- .../metal2vulkan-runtime/src/tests/alias.rs   | 307 ++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/alias.rs   | 320 ++++++++++++++++++
  .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
  .../src/tests/pass_barriers.rs                |   6 +-
- 9 files changed, 499 insertions(+), 33 deletions(-)
+ 9 files changed, 565 insertions(+), 78 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
 index 5c7e02995e44f4d926f9954e6b0b1184e2ab0576..d097fc2d3f18886306b05c9ffde3a9eae683e291 100644
@@ -295,7 +295,7 @@ index ca4a731d565a1de23e73f6c2d23a2bbbec5b64af..bfdcf16d1da6b7c1c82b11daac7d7106
      /// which the caller records), and the textures kept are those that lean on the leading copy.
      pub(crate) fn end(&mut self) -> Vec<OverCopy> {
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 6657cb25637d14dda163e8cd367168a96d6ba46e..59db55d5c6338f287ce5d6ce4182b6dcf37d75ab 100644
+index 6657cb25637d14dda163e8cd367168a96d6ba46e..823431d6bbf0df17e07e1089fee67841849ad2b2 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -1564,6 +1564,7 @@ pub struct RenderCommandEncoder {
@@ -402,21 +402,120 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..59db55d5c6338f287ce5d6ce4182b6dc
          if !self.declared.heaps.contains(&heap) {
              self.declared.heaps.push(heap);
              // An attachment in the heap that the pass holds out of its home layout.
-@@ -8187,6 +8210,13 @@ impl RenderCommandEncoder {
-         if uses.is_empty() {
-             return Ok(());
-         }
-+        if building.alias_split_needed(&uses)
-+            && (self.pass_drew || !self.fresh_pass || heap_attachment(&self.pass))
-+        {
+@@ -8149,52 +8172,67 @@ impl RenderCommandEncoder {
+     fn draw_aliases(&mut self, reads: [Option<&Buffer>; 4], commands: bool) -> Result<(), Error> {
+         let met = self.away.met();
+         self.move_images(&met)?;
+-        let Some(state) = &self.pipeline else {
+-            return Ok(());
+-        };
+-        let draws = &state.inner.compiled.draws;
+-        let tables = &self.tables;
+-        let declared = &self.declared.each;
+-        let factors = (self.factors.as_ref())
+-            .filter(|_| draws.patches && !commands)
+-            .map(|(buffer, _)| &**buffer);
+-        let all = || {
+-            let bound = (draws.buffers.iter()).map(move |&(table, slot, access)| {
+-                (
+-                    tables[table].buffer(slot).and_then(|b| b.placement()),
+-                    access,
+-                )
+-            });
+-            let textures = (draws.textures.iter()).map(move |&(table, slot, access)| {
+-                (
+-                    tables[table].texture(slot).and_then(|t| t.placement()),
+-                    access,
+-                )
+-            });
+-            let declared = declared
+-                .iter()
+-                .map(|(_, access, .., place)| (place.as_ref(), *access));
+-            let read = (draws.bindings.iter())
+-                .filter_map(move |&DrawBinding { index, .. }| tables[VERTEX].buffer(index))
+-                .chain(reads.into_iter().flatten().map(BufferObject::object))
+-                .chain(factors)
+-                .map(|buffer| (buffer.placement(), Access::Read));
+-            bound.chain(textures).chain(declared).chain(read)
++        let mut split = false;
++        let (mut moves, over) = loop {
++            let Some(state) = &self.pipeline else {
++                return Ok(());
++            };
++            let draws = &state.inner.compiled.draws;
++            let tables = &self.tables;
++            let declared = &self.declared.each;
++            let factors = (self.factors.as_ref())
++                .filter(|_| draws.patches && !commands)
++                .map(|(buffer, _)| &**buffer);
++            let all = || {
++                let bound = (draws.buffers.iter()).map(move |&(table, slot, access)| {
++                    (
++                        tables[table].buffer(slot).and_then(|b| b.placement()),
++                        access,
++                    )
++                });
++                let textures = (draws.textures.iter()).map(move |&(table, slot, access)| {
++                    (
++                        tables[table].texture(slot).and_then(|t| t.placement()),
++                        access,
++                    )
++                });
++                let declared = declared
++                    .iter()
++                    .map(|(_, access, .., place)| (place.as_ref(), *access));
++                let read = (draws.bindings.iter())
++                    .filter_map(move |&DrawBinding { index, .. }| tables[VERTEX].buffer(index))
++                    .chain(reads.into_iter().flatten().map(BufferObject::object))
++                    .chain(factors)
++                    .map(|buffer| (buffer.placement(), Access::Read));
++                bound.chain(textures).chain(declared).chain(read)
++            };
++            let building = (self.building.as_deref_mut())
++                .expect("an encoder holds its command buffer's recording until it ends");
++            let uses = building.heap_uses(all());
++            if uses.is_empty() {
++                return Ok(());
++            }
++            if !split
++                && building.alias_split_needed(&uses)
++                && (self.pass_drew || !self.fresh_pass || heap_attachment(&self.pass))
++            {
++                drop(uses);
++                self.split_alias_pass()?;
++                // The new segment has no earlier draws. Rebuild the uses with its number,
++                // but don't split again on an overlap within this draw's own bindings.
++                split = true;
++                continue;
++            }
++            let moves = building.aliases(&uses, true)?;
++            // A buffer's write over a texture's, in the pass: the barrier between them, which reaches
++            // every command, interrupts it as a move does (`alias::takes_over`).
++            let over = building.takes_over(&uses);
++            if over {
++                building.heap_uses_moved(all());
++            }
 +            drop(uses);
-+            self.split_alias_pass()?;
-+            return self.draw_aliases(reads, commands);
-+        }
-         let mut moves = building.aliases(&uses, true)?;
-         // A buffer's write over a texture's, in the pass: the barrier between them, which reaches
-         // every command, interrupts it as a move does (`alias::takes_over`).
-@@ -8583,11 +8613,32 @@ impl RenderCommandEncoder {
++            break (moves, over);
+         };
+-        let building = (self.building.as_deref_mut())
+-            .expect("an encoder holds its command buffer's recording until it ends");
+-        let uses = building.heap_uses(all());
+-        if uses.is_empty() {
+-            return Ok(());
+-        }
+-        let mut moves = building.aliases(&uses, true)?;
+-        // A buffer's write over a texture's, in the pass: the barrier between them, which reaches
+-        // every command, interrupts it as a move does (`alias::takes_over`).
+-        let over = building.takes_over(&uses);
+-        if over {
+-            building.heap_uses_moved(all());
+-        }
+-        drop(uses);
+         // An attachment of the pass is in the layout the pass renders it in, which a move from
+         // undefined would leave: it stays as the pass's begin left it.
+         let pass = &self.pass;
+@@ -8583,11 +8621,32 @@ impl RenderCommandEncoder {
              unsafe { self.pass.begin(device, primary, false) };
          }
          // A resume records inline. Executing the secondary left the primary's state undefined.
@@ -449,7 +548,7 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..59db55d5c6338f287ce5d6ce4182b6dc
      /// Ends the pass's rendering, has `record` record into the command buffer, and begins the
      /// rendering again, loading what it stored; the rendering's draws since it began are
      /// unwritten again. Counted in
-@@ -8608,10 +8659,23 @@ impl RenderCommandEncoder {
+@@ -8608,10 +8667,23 @@ impl RenderCommandEncoder {
          &mut self,
          loaded: bool,
          record: impl FnOnce(&mut Building, &Core, &mut Pass) -> Result<(), Error>,
@@ -473,7 +572,7 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..59db55d5c6338f287ce5d6ce4182b6dc
              return record(building, &self.core, &mut self.pass);
          }
          // Without the loop, the begin again names the twin that loads every attachment, made
-@@ -8653,7 +8717,12 @@ impl RenderCommandEncoder {
+@@ -8653,7 +8725,12 @@ impl RenderCommandEncoder {
              building.count(Metric::RenderingsBeforeFirstDraw);
          }
          rendered(building, &self.pass, self.wrote);
@@ -516,10 +615,10 @@ index 198e039429f8eadce92b8ec8b1de8b19d86e14b9..03c9b41e160f85fb8a236853865314af
          let mut bytes = false;
          for (table, held) in self.tables.iter_mut().zip(from.tables.iter()) {
 diff --git a/crates/metal2vulkan-runtime/src/tests/alias.rs b/crates/metal2vulkan-runtime/src/tests/alias.rs
-index cccb6cf2cabbe1aff165304602cb3bf941769c8e..6fc3fe30d3ea5d5bd59f8834b9594b27904134df 100644
+index cccb6cf2cabbe1aff165304602cb3bf941769c8e..fb9386d5559bbef7e4991f4ccceb0410b21ed5a7 100644
 --- a/crates/metal2vulkan-runtime/src/tests/alias.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/alias.rs
-@@ -1939,4 +1939,311 @@ mod on_device {
+@@ -1939,4 +1939,324 @@ mod on_device {
              }
          });
      }
@@ -545,6 +644,7 @@ index cccb6cf2cabbe1aff165304602cb3bf941769c8e..6fc3fe30d3ea5d5bd59f8834b9594b27
 +                "late_write",
 +                "unused",
 +                "second_draw",
++                "retained_read",
 +                "second_heap",
 +                "copied_heap",
 +                "retry_heap",
@@ -607,7 +707,12 @@ index cccb6cf2cabbe1aff165304602cb3bf941769c8e..6fc3fe30d3ea5d5bd59f8834b9594b27
 +                let mid_pass = visibility
 +                    || matches!(
 +                        mode,
-+                        "second_draw" | "second_heap" | "copied_heap" | "retry_heap" | "end_heap"
++                        "second_draw"
++                            | "retained_read"
++                            | "second_heap"
++                            | "copied_heap"
++                            | "retry_heap"
++                            | "end_heap"
 +                    );
 +                let render_only = mode == "unused" || mid_pass;
 +                let data = if render_only {
@@ -667,6 +772,13 @@ index cccb6cf2cabbe1aff165304602cb3bf941769c8e..6fc3fe30d3ea5d5bd59f8834b9594b27
 +                        q = made.unwrap_or_else(make);
 +                        e.set_render_pipeline_state(&drawn).unwrap();
 +                        e.set_cull_mode(CullMode::None);
++                        if mode == "retained_read" {
++                            e.use_resource(
++                                crate::Resource::Texture(&p.texture),
++                                crate::ResourceUsage::READ,
++                            )
++                            .unwrap();
++                        }
 +                        if render_only {
 +                            e.set_fragment_texture(Some(&p.texture), 0).unwrap();
 +                            e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
@@ -763,7 +875,7 @@ index cccb6cf2cabbe1aff165304602cb3bf941769c8e..6fc3fe30d3ea5d5bd59f8834b9594b27
 +                            e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
 +                                .unwrap();
 +                        }
-+                        if mode == "second_draw" {
++                        if matches!(mode, "second_draw" | "retained_read") {
 +                            e.set_fragment_texture(Some(&green), 0).unwrap();
 +                            e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
 +                                .unwrap();

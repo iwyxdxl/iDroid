@@ -62,10 +62,10 @@ index 8087d36e4d38bc8563b594e917bd0df4fb1b0feb..b3f392054548cfd2280b44ce0ef24525
      /// so far (`crate::alias`), in order.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 diff --git a/crates/metal2vulkan-runtime/src/tests/alias.rs b/crates/metal2vulkan-runtime/src/tests/alias.rs
-index 6fc3fe30d3ea5d5bd59f8834b9594b27904134df..3c84d9736f5bed0d03e55eb25646b2cf4002449f 100644
+index fb9386d5559bbef7e4991f4ccceb0410b21ed5a7..d13264abb00d9f1ea1e4696f5bd732c582ff9ea8 100644
 --- a/crates/metal2vulkan-runtime/src/tests/alias.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/alias.rs
-@@ -2186,6 +2186,7 @@ mod on_device {
+@@ -2199,6 +2199,7 @@ mod on_device {
                          }
                          e.end_encoding();
                          if mode == "unused" {
