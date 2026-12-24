@@ -18,15 +18,15 @@ Upstream-Status: Pending
 Signed-off-by: iwyxdxl <iwyxdxl@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/alias.rs      |   4 +-
- crates/metal2vulkan-runtime/src/command.rs    |  88 +++--
+ crates/metal2vulkan-runtime/src/command.rs    |  91 ++++-
  crates/metal2vulkan-runtime/src/device.rs     |   4 +
  crates/metal2vulkan-runtime/src/over.rs       |  30 ++
- .../src/render_encoder.rs                     | 177 +++++++---
+ .../src/render_encoder.rs                     | 193 ++++++---
  .../src/render_encoder/pass_cut.rs            |  13 +-
- .../metal2vulkan-runtime/src/tests/alias.rs   | 320 ++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/alias.rs   | 381 ++++++++++++++++++
  .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
  .../src/tests/pass_barriers.rs                |   6 +-
- 9 files changed, 565 insertions(+), 78 deletions(-)
+ 9 files changed, 640 insertions(+), 83 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
 index 5c7e02995e44f4d926f9954e6b0b1184e2ab0576..d097fc2d3f18886306b05c9ffde3a9eae683e291 100644
@@ -44,7 +44,7 @@ index 5c7e02995e44f4d926f9954e6b0b1184e2ab0576..d097fc2d3f18886306b05c9ffde3a9ea
  //! keep them only while a placement of the device takes part (`crate::hazard::HeapIds::look`), so a
  //! program none of whose heap resources meet pays one test a command. A segment with a command from
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 8a7d077b1ea9b1ac3cb4bb2641a74f00dc54cac2..8087d36e4d38bc8563b594e917bd0df4fb1b0feb 100644
+index 8a7d077b1ea9b1ac3cb4bb2641a74f00dc54cac2..523303849938641a0c5845740e96d7dab3d60151 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -360,8 +360,8 @@ pub(crate) struct Building {
@@ -151,7 +151,7 @@ index 8a7d077b1ea9b1ac3cb4bb2641a74f00dc54cac2..8087d36e4d38bc8563b594e917bd0df4
                  ended
              }
              None => Ok(()),
-@@ -2183,13 +2201,37 @@ impl Building {
+@@ -2183,13 +2201,40 @@ impl Building {
      /// ([`list_handed`](Self::list_handed)).
      fn split(&mut self) -> Result<(), Error> {
          self.close(&[], None)?;
@@ -186,11 +186,14 @@ index 8a7d077b1ea9b1ac3cb4bb2641a74f00dc54cac2..8087d36e4d38bc8563b594e917bd0df4
 +        self.host_written = host_written;
 +        self.opens_look();
 +        self.set_primary(next);
++        // Resuming loads the attachments again. Even an unlinked placement
++        // can gain an alias later in this segment.
++        self.heap_uses_moved(crate::render_encoder::attachment_places(pass));
 +        ended
      }
  
      /// Lists what each segment hands over of memory another API shares ([`Segment::handed`])
-@@ -2500,7 +2542,7 @@ impl Building {
+@@ -2500,7 +2545,7 @@ impl Building {
      /// a check would go ahead of a use of one of the placement's links in it, and the moves owed
      /// in place, which the caller records before the command ([`record_moves`](Self::record_moves),
      /// or inside a rendering between its end and its new beginning). Inside a rendering
@@ -199,7 +202,7 @@ index 8a7d077b1ea9b1ac3cb4bb2641a74f00dc54cac2..8087d36e4d38bc8563b594e917bd0df4
      pub(crate) fn aliases(
          &mut self,
          uses: &[(&Arc<Placement>, Use)],
-@@ -2513,13 +2555,7 @@ impl Building {
+@@ -2513,13 +2558,7 @@ impl Building {
              self.opens_look();
              self.split()?;
          }
@@ -214,7 +217,7 @@ index 8a7d077b1ea9b1ac3cb4bb2641a74f00dc54cac2..8087d36e4d38bc8563b594e917bd0df4
              self.split()?;
              self.last().continues = true;
              self.opens_look();
-@@ -2527,6 +2563,16 @@ impl Building {
+@@ -2527,6 +2566,16 @@ impl Building {
          Ok(self.alias_marks(uses))
      }
  
@@ -295,7 +298,7 @@ index ca4a731d565a1de23e73f6c2d23a2bbbec5b64af..bfdcf16d1da6b7c1c82b11daac7d7106
      /// which the caller records), and the textures kept are those that lean on the leading copy.
      pub(crate) fn end(&mut self) -> Vec<OverCopy> {
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 6657cb25637d14dda163e8cd367168a96d6ba46e..823431d6bbf0df17e07e1089fee67841849ad2b2 100644
+index 6657cb25637d14dda163e8cd367168a96d6ba46e..92155ec913c512a96e2a97584febf984019f5a1e 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -1564,6 +1564,7 @@ pub struct RenderCommandEncoder {
@@ -330,7 +333,7 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..823431d6bbf0df17e07e1089fee67841
  }
  
  /// Where the pass of an encoder comes from ([`CommandBuffer::encoder`]).
-@@ -2049,6 +2053,7 @@ fn begin(
+@@ -2049,16 +2053,13 @@ fn begin(
          building.keep_render_pass(objects.held());
      }
      building.split_after_compute_write()?;
@@ -338,7 +341,18 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..823431d6bbf0df17e07e1089fee67841
      // Heap textures it renders into that an alias's write left stale move from undefined first
      // (`crate::alias`).
      building.opens_look();
-@@ -2168,6 +2173,7 @@ fn begin(
+     let mut unaliased = Vec::new();
+     if building.aliased() {
+-        unaliased = building.pass_places(|| {
+-            (pass.targets().map(|t| &t.texture))
+-                .chain(resolves().map(|r| &r.texture))
+-                .map(|texture| (TextureObject::object(texture).placement(), Access::Write))
+-        })?;
++        unaliased = building.pass_places(|| attachment_places(pass))?;
+         // A pass with its own layout changes or loads must take the
+         // placements home before moving or reading them again.
+         if planes_in
+@@ -2168,6 +2169,7 @@ fn begin(
              command,
              visibility,
              away_deferred: false,
@@ -346,7 +360,7 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..823431d6bbf0df17e07e1089fee67841
          });
      }
      if !planes_in && !wider_clear && !pass.stands_in {
-@@ -2183,6 +2189,7 @@ fn begin(
+@@ -2183,6 +2185,7 @@ fn begin(
              command,
              visibility,
              away_deferred: true,
@@ -354,7 +368,7 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..823431d6bbf0df17e07e1089fee67841
          });
      }
      let mut away = InlineBarriers::new();
-@@ -2300,19 +2307,35 @@ fn begin(
+@@ -2300,19 +2303,45 @@ fn begin(
          command,
          visibility,
          away_deferred: false,
@@ -362,14 +376,24 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..823431d6bbf0df17e07e1089fee67841
      })
  }
  
++pub(crate) fn attachment_places(
++    pass: &Pass,
++) -> impl Iterator<Item = (Option<&Arc<alias::Placement>>, Access)> {
++    let resolves = pass
++        .resolving
++        .then(|| pass.resolves())
++        .into_iter()
++        .flatten();
++    pass.targets()
++        .map(|t| &t.texture)
++        .chain(resolves.map(|r| &r.texture))
++        .map(|texture| (TextureObject::object(texture).placement(), Access::Write))
++}
++
 +// A late alias can invalidate placement history. Only inspect attachments when
 +// that history would split the pass before a fresh segment's first draw.
 +fn heap_attachment(pass: &Pass) -> bool {
-+    pass.targets()
-+        .any(|t| TextureObject::object(&t.texture).placement().is_some())
-+        || pass
-+            .resolves()
-+            .any(|r| TextureObject::object(&r.texture).placement().is_some())
++    attachment_places(pass).any(|(place, _)| place.is_some())
 +}
 +
  /// A read of each texture of the heap in block `heap` not yet moved from the undefined layout it is
@@ -393,7 +417,7 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..823431d6bbf0df17e07e1089fee67841
      }
      Ok(())
  }
-@@ -5214,7 +5237,7 @@ impl RenderCommandEncoder {
+@@ -5214,7 +5243,7 @@ impl RenderCommandEncoder {
          let building = self.building();
          let block = building.device.block(heap)?;
          building.declare_heap(&block);
@@ -402,7 +426,7 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..823431d6bbf0df17e07e1089fee67841
          if !self.declared.heaps.contains(&heap) {
              self.declared.heaps.push(heap);
              // An attachment in the heap that the pass holds out of its home layout.
-@@ -8149,52 +8172,67 @@ impl RenderCommandEncoder {
+@@ -8149,52 +8178,67 @@ impl RenderCommandEncoder {
      fn draw_aliases(&mut self, reads: [Option<&Buffer>; 4], commands: bool) -> Result<(), Error> {
          let met = self.away.met();
          self.move_images(&met)?;
@@ -515,7 +539,7 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..823431d6bbf0df17e07e1089fee67841
          // An attachment of the pass is in the layout the pass renders it in, which a move from
          // undefined would leave: it stays as the pass's begin left it.
          let pass = &self.pass;
-@@ -8583,11 +8621,32 @@ impl RenderCommandEncoder {
+@@ -8583,11 +8627,32 @@ impl RenderCommandEncoder {
              unsafe { self.pass.begin(device, primary, false) };
          }
          // A resume records inline. Executing the secondary left the primary's state undefined.
@@ -548,7 +572,7 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..823431d6bbf0df17e07e1089fee67841
      /// Ends the pass's rendering, has `record` record into the command buffer, and begins the
      /// rendering again, loading what it stored; the rendering's draws since it began are
      /// unwritten again. Counted in
-@@ -8608,10 +8667,23 @@ impl RenderCommandEncoder {
+@@ -8608,10 +8673,23 @@ impl RenderCommandEncoder {
          &mut self,
          loaded: bool,
          record: impl FnOnce(&mut Building, &Core, &mut Pass) -> Result<(), Error>,
@@ -572,7 +596,7 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..823431d6bbf0df17e07e1089fee67841
              return record(building, &self.core, &mut self.pass);
          }
          // Without the loop, the begin again names the twin that loads every attachment, made
-@@ -8653,7 +8725,12 @@ impl RenderCommandEncoder {
+@@ -8653,7 +8731,12 @@ impl RenderCommandEncoder {
              building.count(Metric::RenderingsBeforeFirstDraw);
          }
          rendered(building, &self.pass, self.wrote);
@@ -615,10 +639,10 @@ index 198e039429f8eadce92b8ec8b1de8b19d86e14b9..03c9b41e160f85fb8a236853865314af
          let mut bytes = false;
          for (table, held) in self.tables.iter_mut().zip(from.tables.iter()) {
 diff --git a/crates/metal2vulkan-runtime/src/tests/alias.rs b/crates/metal2vulkan-runtime/src/tests/alias.rs
-index cccb6cf2cabbe1aff165304602cb3bf941769c8e..fb9386d5559bbef7e4991f4ccceb0410b21ed5a7 100644
+index cccb6cf2cabbe1aff165304602cb3bf941769c8e..e926d7189d7a5c3eab3fcc29d8605994aeff31b5 100644
 --- a/crates/metal2vulkan-runtime/src/tests/alias.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/alias.rs
-@@ -1939,4 +1939,324 @@ mod on_device {
+@@ -1939,4 +1939,385 @@ mod on_device {
              }
          });
      }
@@ -646,6 +670,7 @@ index cccb6cf2cabbe1aff165304602cb3bf941769c8e..fb9386d5559bbef7e4991f4ccceb0410
 +                "second_draw",
 +                "retained_read",
 +                "second_heap",
++                "resumed_depth",
 +                "copied_heap",
 +                "retry_heap",
 +                "end_heap",
@@ -699,6 +724,7 @@ index cccb6cf2cabbe1aff165304602cb3bf941769c8e..fb9386d5559bbef7e4991f4ccceb0410
 +            let mut orders = Vec::new();
 +            for (i, mode) in modes.into_iter().enumerate() {
 +                let index = FIRST + 5 * i as u32;
++                let depth_heap = (mode == "resumed_depth").then(|| heap(name, &device));
 +                let (block, heap) = heap(name, &device);
 +                let spec = (0, PixelFormat::RGBA16Float, 64, 64);
 +                let p = place(name, &device, heap, spec, index);
@@ -710,6 +736,7 @@ index cccb6cf2cabbe1aff165304602cb3bf941769c8e..fb9386d5559bbef7e4991f4ccceb0410
 +                        "second_draw"
 +                            | "retained_read"
 +                            | "second_heap"
++                            | "resumed_depth"
 +                            | "copied_heap"
 +                            | "retry_heap"
 +                            | "end_heap"
@@ -767,10 +794,39 @@ index cccb6cf2cabbe1aff165304602cb3bf941769c8e..fb9386d5559bbef7e4991f4ccceb0410
 +                        if visibility {
 +                            descriptor.visibility_result_buffer = Some(dst.clone());
 +                        }
++                        let depth = |range| {
++                            let mut desc = TextureDescriptor::new(
++                                TextureType::Type2D,
++                                PixelFormat::Depth32Float,
++                                draw::SIDE,
++                                draw::SIDE,
++                            );
++                            desc.usage = TextureUsage::RENDER_TARGET;
++                            desc.storage_mode = StorageMode::Private;
++                            device.new_heap_texture_for_views(&desc, range, 0).unwrap()
++                        };
++                        let with_depth = depth_heap.as_ref().map(|&(_, range)| {
++                            descriptor.depth_attachment.texture = Some(depth(range));
++                            descriptor.depth_attachment.load_action = LoadAction::Clear;
++                            descriptor.depth_attachment.clear_depth = 1.0;
++                            descriptor.depth_attachment.store_action = StoreAction::Store;
++                            let mut pipeline = d.clone();
++                            pipeline.depth_format = Some(PixelFormat::Depth32Float);
++                            state(name, &device, &pipeline)
++                        });
 +                        let mut e = cb.render_command_encoder(&descriptor).unwrap();
 +                        // A pass-entry check cannot see an alias placed inside the encoder.
 +                        q = made.unwrap_or_else(make);
-+                        e.set_render_pipeline_state(&drawn).unwrap();
++                        e.set_render_pipeline_state(with_depth.as_ref().unwrap_or(&drawn))
++                            .unwrap();
++                        if with_depth.is_some() {
++                            let mut writes = crate::DepthStencilDescriptor::default();
++                            writes.depth_write_enabled = true;
++                            e.set_depth_stencil_state(Some(
++                                &device.new_depth_stencil_state(&writes),
++                            ))
++                            .unwrap();
++                        }
 +                        e.set_cull_mode(CullMode::None);
 +                        if mode == "retained_read" {
 +                            e.use_resource(
@@ -839,6 +895,7 @@ index cccb6cf2cabbe1aff165304602cb3bf941769c8e..fb9386d5559bbef7e4991f4ccceb0410
 +                                    | "late_heap"
 +                                    | "late_first_heap"
 +                                    | "second_heap"
++                                    | "resumed_depth"
 +                                    | "copied_heap"
 +                                    | "retry_heap"
 +                            )
@@ -867,6 +924,15 @@ index cccb6cf2cabbe1aff165304602cb3bf941769c8e..fb9386d5559bbef7e4991f4ccceb0410
 +                            }
 +                            // The declaration alone must order Q. Never bind it for this draw.
 +                            e.use_heap(block.id).unwrap();
++                            if with_depth.is_some() {
++                                // The second draw needs the depth written before the independent split.
++                                let mut test = crate::DepthStencilDescriptor::default();
++                                test.depth_compare_function = crate::CompareFunction::Equal;
++                                e.set_depth_stencil_state(Some(
++                                    &device.new_depth_stencil_state(&test),
++                                ))
++                                .unwrap();
++                            }
 +                            e.set_fragment_texture(Some(&green), 0).unwrap();
 +                        } else if mode != "unused" {
 +                            e.set_fragment_texture(Some(&q.texture), 0).unwrap();
@@ -881,6 +947,19 @@ index cccb6cf2cabbe1aff165304602cb3bf941769c8e..fb9386d5559bbef7e4991f4ccceb0410
 +                                .unwrap();
 +                        }
 +                        e.end_encoding();
++                        if let Some((_, range)) = &depth_heap {
++                            assert_eq!(
++                                cb.alias_checks_for_test(),
++                                [0, 1],
++                                "{name}: before depth reuse"
++                            );
++                            // Create the link only after the resumed pass has used the depth image.
++                            let mut reuse = RenderPassDescriptor::default();
++                            reuse.depth_attachment.texture = Some(depth(*range));
++                            reuse.depth_attachment.load_action = LoadAction::Clear;
++                            reuse.depth_attachment.store_action = StoreAction::Store;
++                            cb.render_command_encoder(&reuse).unwrap().end_encoding();
++                        }
 +                        if mode == "unused" {
 +                            cb.render_command_encoder(&pass(&target, None))
 +                                .unwrap()
@@ -926,11 +1005,17 @@ index cccb6cf2cabbe1aff165304602cb3bf941769c8e..fb9386d5559bbef7e4991f4ccceb0410
 +                }
 +                drop((init, cb, p, q, src, dst, buffers));
 +                device.release_block(block).unwrap();
++                if let Some((depth_block, _)) = depth_heap {
++                    device.release_block(depth_block).unwrap();
++                }
 +            }
 +            for (mode, checks, moved, saved) in orders {
 +                if mode == "unused" {
 +                    assert_eq!(checks, [0], "{name}: {mode}");
 +                    assert_eq!(moved, 0, "{name}: {mode}");
++                } else if mode == "resumed_depth" {
++                    assert_eq!(checks, [0, 1, 1], "{name}: {mode}");
++                    assert_eq!(moved, 2, "{name}: {mode}");
 +                } else if mode.starts_with("late_first_") {
 +                    assert_eq!(checks, [1], "{name}: {mode}");
 +                    assert_eq!(moved, 1, "{name}: {mode}");

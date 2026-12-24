@@ -44,7 +44,7 @@ index d097fc2d3f18886306b05c9ffde3a9eae683e291..c18aa8d767bda05541f60d48c366c7e1
      .collect()
  }
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 8087d36e4d38bc8563b594e917bd0df4fb1b0feb..b3f392054548cfd2280b44ce0ef24525f187d519 100644
+index 523303849938641a0c5845740e96d7dab3d60151..34f2f741614071d1dc8e39f766a4bf67e938d543 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -1892,6 +1892,13 @@ impl CommandBuffer {
@@ -62,12 +62,12 @@ index 8087d36e4d38bc8563b594e917bd0df4fb1b0feb..b3f392054548cfd2280b44ce0ef24525
      /// so far (`crate::alias`), in order.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 diff --git a/crates/metal2vulkan-runtime/src/tests/alias.rs b/crates/metal2vulkan-runtime/src/tests/alias.rs
-index fb9386d5559bbef7e4991f4ccceb0410b21ed5a7..d13264abb00d9f1ea1e4696f5bd732c582ff9ea8 100644
+index e926d7189d7a5c3eab3fcc29d8605994aeff31b5..182b17e199256908d23c84a4435249b12fc6d34d 100644
 --- a/crates/metal2vulkan-runtime/src/tests/alias.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/alias.rs
-@@ -2199,6 +2199,7 @@ mod on_device {
+@@ -2254,6 +2254,7 @@ mod on_device {
+                             cb.render_command_encoder(&reuse).unwrap().end_encoding();
                          }
-                         e.end_encoding();
                          if mode == "unused" {
 +                            assert!(!cb.has_alias_marks_for_test(), "{name}: read of P alone");
                              cb.render_command_encoder(&pass(&target, None))
